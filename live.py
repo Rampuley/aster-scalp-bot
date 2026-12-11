@@ -421,6 +421,8 @@ class AsterLiveBot:
 
         if self.has_auth() and not self.dry_run:
             equity = self.client.usdt_balance()
+            if not self.state.get("start_equity"):
+                self.state["start_equity"] = round(equity, 4)
             self.state["equity"] = round(equity, 4)
             self.state["peak_equity"] = round(max(float(self.state.get("peak_equity", equity)), equity), 4)
         else:

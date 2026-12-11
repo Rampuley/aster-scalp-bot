@@ -140,13 +140,10 @@ def build_snapshot():
     risk_cfg = cfg.get("risk", {})
     eff_risk = effective_risk_pct(equity, peak_equity, risk_cfg)
     dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
-    target_2x = initial_eq * 2.0
-    target_4x = initial_eq * 4.0
-    mult = (equity / initial_eq) if initial_eq > 0 else 1.0
     min_entry_margin = equity * (float(risk_cfg.get("min_margin_pct", 30.0)) / 100.0)
     max_entry_margin = equity * (float(risk_cfg.get("max_margin_pct", 50.0)) / 100.0)
 
-    # Ringkasan Win Rate & Growth Asset (prioritas Live jika sudah ada trade, fallback Backtest)
+    # Ringkasan Win Rate & Growth Asset murni dari Live Testnet (tidak dicampur Backtest)
     if all_live_trades:
         pnls = [float(t.get("net_pnl", 0.0)) for t in all_live_trades]
         wins = sum(1 for p in pnls if p > 0)
@@ -154,30 +151,24 @@ def build_snapshot():
         gw = sum(p for p in pnls if p > 0)
         gl = abs(sum(p for p in pnls if p <= 0))
         pf = round(gw / gl, 2) if gl > 0 else 99.9
-        start_asset = max(float(all_live_trades[0].get("equity_after", initial_eq)) - pnls[0], 0.01)
-        cur_asset = equity
-        perf_source = "LIVE"
-    elif bt_summary:
-        total_bt = int(bt_summary.get("total_trades", 0))
-        wins = sum(1 for t in all_bt_trades if float(t.get("net_pnl", 0.0)) > 0)
-        losses = max(0, total_bt - wins)
-        pf = float(bt_summary.get("profit_factor", 0.0))
-        start_asset = float(bt_summary.get("initial_equity", initial_eq))
-        cur_asset = float(bt_summary.get("final_equity", start_asset))
-        perf_source = "BACKTEST"
+        start_asset = float(state.get("start_equity") or max(float(all_live_trades[0].get("equity_after", equity)) - pnls[0], 0.01))
     else:
         wins, losses, pf = 0, 0, 0.0
-        start_asset, cur_asset = initial_eq, equity
-        perf_source = "NONE"
+        start_asset = float(state.get("start_equity") or (equity if equity > 0 else initial_eq))
 
+    cur_asset = equity
     total_perf_trades = wins + losses
     win_rate_pct = round((wins / total_perf_trades) * 100.0, 2) if total_perf_trades > 0 else 0.0
     growth_usdt = round(cur_asset - start_asset, 2)
     growth_pct = round(((cur_asset - start_asset) / start_asset) * 100.0, 2) if start_asset > 0 else 0.0
     growth_mult = round(cur_asset / start_asset, 2) if start_asset > 0 else 1.0
 
+    target_2x = start_asset * 2.0
+    target_4x = start_asset * 4.0
+    mult = growth_mult
+
     performance = {
-        "source": perf_source,
+        "source": "LIVE",
         "total_trades": total_perf_trades,
         "wins": wins,
         "losses": losses,
@@ -210,7 +201,7 @@ def build_snapshot():
             "price": radar.get("price", 0.0),
         },
         "account": {
-            "initial_equity": round(initial_eq, 2),
+            "initial_equity": round(start_asset, 2),
             "equity": round(equity, 2),
             "peak_equity": round(peak_equity, 2),
             "drawdown_pct": round(dd_pct, 2),
@@ -219,8 +210,8 @@ def build_snapshot():
             "multiplier": round(mult, 2),
             "target_2x_usdt": round(target_2x, 2),
             "target_4x_usdt": round(target_4x, 2),
-            "progress_2x_pct": round(min(100.0, max(0.0, (equity - initial_eq) / max(initial_eq, 1e-6) * 100.0)), 1),
-            "progress_4x_pct": round(min(100.0, max(0.0, (equity - initial_eq) / max(initial_eq * 3.0, 1e-6) * 100.0)), 1),
+            "progress_2x_pct": round(min(100.0, max(0.0, (equity - start_asset) / max(start_asset, 1e-6) * 100.0)), 1),
+            "progress_4x_pct": round(min(100.0, max(0.0, (equity - start_asset) / max(start_asset * 3.0, 1e-6) * 100.0)), 1),
             "min_entry_margin": round(min_entry_margin, 2),
             "max_entry_margin": round(max_entry_margin, 2),
         },
