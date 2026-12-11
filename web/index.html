@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASTERUSDT Scalping Compounding Terminal</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="ticker">ASTER<span>USDT</span></div>
+        <div class="price-box">
+          <span id="live-price" class="price">0.0000</span>
+          <span id="bot-badge" class="badge standby">STANDBY</span>
+        </div>
+      </div>
+
+      <div class="compass">
+        <div class="compass-item">
+          <span class="label">Kompas Utama</span>
+          <span id="bias-main" class="pill neutral">NEUTRAL</span>
+        </div>
+        <div class="compass-item">
+          <span class="label">1H</span>
+          <span id="bias-1h" class="pill neutral">NEUTRAL</span>
+        </div>
+        <div class="compass-item">
+          <span class="label">4H</span>
+          <span id="bias-4h" class="pill neutral">NEUTRAL</span>
+        </div>
+        <div class="compass-item">
+          <span class="label">ADX 1H</span>
+          <span id="adx-1h" class="mono">0.0</span>
+        </div>
+      </div>
+
+      <div class="goal-wrap">
+        <div class="goal-head">
+          <span>Target Compounding 2.00x</span>
+          <span id="goal-text" class="mono">1.00x ($100.00 / $200.00)</span>
+        </div>
+        <div class="progress-track">
+          <div id="goal-bar" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <article class="card">
+        <div class="card-label">Ekuitas & Peak</div>
+        <div id="kpi-equity" class="card-value">$0.00</div>
+        <div id="kpi-peak" class="card-sub">Peak: $0.00 | DD: 0.0%</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Risiko Compounding</div>
+        <div id="kpi-risk" class="card-value">2.5%</div>
+        <div id="kpi-lev" class="card-sub">Maks Leverage: 15x Isolated</div>
+      </article>
+      <article class="card">
+        <div class="card-label">RiskGuard Harian</div>
+        <div id="kpi-guard" class="card-value">0.00R</div>
+        <div id="kpi-guard-sub" class="card-sub">OK</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Hasil Backtest Terakhir</div>
+        <div id="kpi-bt" class="card-value">-</div>
+        <div id="kpi-bt-sub" class="card-sub">Jalankan backtest.py untuk melihat</div>
+      </article>
+    </section>
+
+    <main class="main-grid">
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>Radar Setup 15m</h2>
+          <span id="radar-updated" class="mono muted">-</span>
+        </div>
+        <div class="ind-grid">
+          <div><span>EMA 9</span><strong id="ind-ema9" class="mono">-</strong></div>
+          <div><span>EMA 21</span><strong id="ind-ema21" class="mono">-</strong></div>
+          <div><span>RSI 14</span><strong id="ind-rsi" class="mono">-</strong></div>
+          <div><span>ADX 14</span><strong id="ind-adx" class="mono">-</strong></div>
+          <div><span>RVOL</span><strong id="ind-rvol" class="mono">-</strong></div>
+          <div><span>ATR 14</span><strong id="ind-atr" class="mono">-</strong></div>
+        </div>
+        <div id="setup-list" class="setup-list"></div>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>Posisi Aktif</h2>
+          <span id="pos-side" class="pill neutral">TIDAK ADA POSISI</span>
+        </div>
+        <div id="pos-body" class="pos-empty">
+          Menunggu sinyal scalping 15m ASTERUSDT...
+        </div>
+      </section>
+    </main>
+
+    <section class="card panel chart-panel">
+      <div class="panel-head">
+        <h2>Kurva Ekuitas Compounding</h2>
+        <span id="chart-source" class="mono muted">-</span>
+      </div>
+      <canvas id="equity-canvas" height="220"></canvas>
+    </section>
+
+    <section class="card panel">
+      <div class="tabs">
+        <button class="tab active" data-tab="live">Riwayat Live Testnet</button>
+        <button class="tab" data-tab="backtest">Riwayat Backtest</button>
+        <button class="tab" data-tab="logs">Log Aktivitas</button>
+      </div>
+      <div id="tab-live" class="tab-content active"></div>
+      <div id="tab-backtest" class="tab-content"></div>
+      <div id="tab-logs" class="tab-content"></div>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

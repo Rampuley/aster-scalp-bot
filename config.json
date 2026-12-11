@@ -1,0 +1,72 @@
+{
+  "symbol": "ASTERUSDT",
+  "spec": {
+    "qty_step": 1,
+    "min_qty": 1,
+    "min_notional": 5.0,
+    "tick_size": 0.0001
+  },
+  "timeframes": {
+    "entry": "15m",
+    "mid": "1h",
+    "high": "4h"
+  },
+  "risk": {
+    "risk_per_trade_pct": 2.5,
+    "dd_throttle_pct": 10.0,
+    "throttled_risk_pct": 1.5,
+    "max_leverage": 15,
+    "max_stop_roe_pct": 55.0,
+    "daily_loss_limit_r": 4.0,
+    "max_consecutive_losses": 3,
+    "cooldown_bars_after_sl": 3
+  },
+  "strategy": {
+    "min_stop_pct": 0.8,
+    "max_stop_pct": 5.5,
+    "atr_stop_mult": 2.2,
+    "bb_period": 20,
+    "climax_bb_mult": 2.5,
+    "climax_rsi_long": 26.0,
+    "climax_rsi_short": 74.0,
+    "climax_rvol_min": 1.5,
+    "snapback_bb_mult": 2.2,
+    "snapback_rsi_long": 28.0,
+    "snapback_rsi_short": 72.0,
+    "snapback_adx_max": 35.0,
+    "enabled_setups": [
+      "climax_reversal",
+      "range_snapback"
+    ]
+  },
+  "exits": {
+    "partial_at_r": 1.2,
+    "partial_fraction": 0.0,
+    "take_profit_r": 2.5,
+    "snapback_tp_r": 1.8,
+    "breakeven_buffer_pct": 0.15,
+    "chandelier_atr_mult": 2.2,
+    "max_hold_bars": 48
+  },
+  "costs": {
+    "taker_fee_pct": 0.05,
+    "slippage_pct": 0.02,
+    "funding_pct_per_8h": 0.01
+  },
+  "backtest": {
+    "start": "2026-01-01",
+    "end": "2026-03-31",
+    "initial_equity": 100.0
+  },
+  "live": {
+    "base_url": "https://testnet.binancefuture.com",
+    "check_every_sec": 15,
+    "kline_15m_limit": 300,
+    "kline_1h_limit": 120,
+    "kline_4h_limit": 80
+  },
+  "dashboard": {
+    "host": "127.0.0.1",
+    "port": 8081
+  }
+}

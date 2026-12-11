@@ -1,0 +1,259 @@
+"""Server dashboard pemantauan real-time (SSE) untuk ASTERUSDT Scalping Bot."""
+import csv
+import json
+import mimetypes
+import os
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from binance_client import BinanceFutures
+from data import klines_from_binance_rest
+from risk import effective_risk_pct
+from strategy import compute_htf_bias, inspect_entry_setups, prepare_entry_features
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+STATE_FILE = os.path.join(HERE, "state_live.json")
+RESULTS_DIR = os.path.join(HERE, "results")
+LOG_DIR = os.path.join(HERE, "logs")
+WEB_DIR = os.path.join(HERE, "web")
+
+_MARKET_CACHE = {"ts": 0.0, "data": None}
+
+
+def _load_json(path, default=None):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _read_csv_tail(path, limit=50):
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        return rows[-limit:][::-1]
+    except OSError:
+        return []
+
+
+def _read_log_tail(path, lines=40):
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            all_lines = f.read().splitlines()
+        return all_lines[-lines:]
+    except OSError:
+        return []
+
+
+def _fetch_public_radar(cfg):
+    """Ambil data publik ASTERUSDT Testnet (di-cache 5 detik agar responsif)."""
+    now = time.time()
+    if _MARKET_CACHE["data"] is not None and (now - _MARKET_CACHE["ts"]) < 5.0:
+        return _MARKET_CACHE["data"]
+
+    client = BinanceFutures(cfg["live"]["base_url"])
+    symbol = cfg["symbol"]
+    raw_15m = client.klines(symbol, "15m", limit=250)
+    raw_1h = client.klines(symbol, "1h", limit=100)
+    raw_4h = client.klines(symbol, "4h", limit=70)
+
+    df_15m_all = klines_from_binance_rest(raw_15m)
+    df_15m = df_15m_all.iloc[:-1] if len(df_15m_all) > 2 else df_15m_all
+    df_1h = klines_from_binance_rest(raw_1h)
+    df_1h = df_1h.iloc[:-1] if len(df_1h) > 2 else df_1h
+    df_4h = klines_from_binance_rest(raw_4h)
+    df_4h = df_4h.iloc[:-1] if len(df_4h) > 2 else df_4h
+
+    price = float(df_15m_all["close"].iloc[-1]) if not df_15m_all.empty else 0.0
+    htf = compute_htf_bias(df_1h, df_4h)
+    feat = prepare_entry_features(df_15m, cfg["strategy"])
+    radar_entry = inspect_entry_setups(feat, htf, cfg["strategy"], cfg["exits"])
+
+    payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "price": round(price, 5),
+        "htf": htf,
+        "indicators": radar_entry["indicators"],
+        "setups": radar_entry["setups"],
+        "active_signal": radar_entry["active_signal"],
+    }
+    _MARKET_CACHE["ts"] = now
+    _MARKET_CACHE["data"] = payload
+    return payload
+
+
+def _state_is_fresh(state, max_age_sec=25):
+    if not state or not state.get("radar"):
+        return False
+    updated = state["radar"].get("updated_at")
+    if not updated:
+        return False
+    try:
+        dt = datetime.fromisoformat(updated)
+        age = (datetime.now(timezone.utc) - dt).total_seconds()
+        return age <= max_age_sec
+    except ValueError:
+        return False
+
+
+def build_snapshot():
+    """Bangun payload JSON lengkap untuk frontend dashboard & API."""
+    cfg = _load_json(CONFIG_PATH, {})
+    state = _load_json(STATE_FILE, {}) or {}
+    bt_summary = _load_json(os.path.join(RESULTS_DIR, "aster_summary.json"), None)
+    live_trades = _read_csv_tail(os.path.join(LOG_DIR, "trades_live.csv"), limit=40)
+    bt_trades = _read_csv_tail(os.path.join(RESULTS_DIR, "aster_trades.csv"), limit=40)
+    logs = _read_log_tail(os.path.join(LOG_DIR, "live.log"), lines=35)
+
+    bot_live = _state_is_fresh(state, max_age_sec=35)
+    if bot_live:
+        radar = state["radar"]
+    else:
+        try:
+            radar = _fetch_public_radar(cfg)
+        except Exception as e:
+            radar = state.get("radar") or {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "price": 0.0,
+                "htf": {"bias": "NEUTRAL", "bias_1h": "NEUTRAL", "bias_4h": "NEUTRAL", "adx_1h": 0.0},
+                "indicators": {},
+                "setups": [],
+                "active_signal": None,
+                "error": str(e),
+            }
+
+    initial_eq = float(cfg.get("backtest", {}).get("initial_equity", 100.0))
+    equity = float(state.get("equity", initial_eq))
+    peak_equity = float(state.get("peak_equity", equity))
+    eff_risk = effective_risk_pct(equity, peak_equity, cfg.get("risk", {}))
+    dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
+    target_2x = initial_eq * 2.0
+    mult = (equity / initial_eq) if initial_eq > 0 else 1.0
+
+    # Bangun kurva ekuitas: prioritaskan live trades bila tersedia, atau dari backtest
+    curve_src = list(reversed(live_trades)) if live_trades else list(reversed(bt_trades))
+    equity_points = []
+    if curve_src:
+        start_val = float(bt_summary["initial_equity"]) if (not live_trades and bt_summary) else initial_eq
+        equity_points.append({"label": "Start", "equity": start_val})
+        for t in curve_src[-60:]:
+            equity_points.append({
+                "label": str(t.get("exit_time", ""))[:16],
+                "equity": float(t.get("equity_after", start_val)),
+            })
+
+    return {
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "bot_status": "LIVE" if bot_live else "STANDBY",
+        "market": {
+            "symbol": cfg.get("symbol", "ASTERUSDT"),
+            "price": radar.get("price", 0.0),
+        },
+        "account": {
+            "initial_equity": round(initial_eq, 2),
+            "equity": round(equity, 2),
+            "peak_equity": round(peak_equity, 2),
+            "drawdown_pct": round(dd_pct, 2),
+            "effective_risk_pct": round(eff_risk, 2),
+            "max_leverage": cfg.get("risk", {}).get("max_leverage", 15),
+            "multiplier": round(mult, 2),
+            "target_2x_usdt": round(target_2x, 2),
+            "progress_2x_pct": round(min(100.0, max(0.0, (equity - initial_eq) / max(initial_eq, 1e-6) * 100.0)), 1),
+        },
+        "guard": state.get("guard") or {
+            "daily_r": 0.0,
+            "consecutive_losses": 0,
+            "cooldown_remaining": 0,
+            "allowed": True,
+            "reason": "OK",
+        },
+        "position": state.get("position"),
+        "radar": radar,
+        "backtest_summary": bt_summary,
+        "live_trades": live_trades,
+        "backtest_trades": bt_trades,
+        "equity_points": equity_points,
+        "logs": logs,
+    }
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return  # senyapkan log akses HTTP standar
+
+    def _send_json(self, obj, status=200):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_file(self, rel_path):
+        safe_path = os.path.normpath(os.path.join(WEB_DIR, rel_path.lstrip("/")))
+        if not safe_path.startswith(WEB_DIR) or not os.path.isfile(safe_path):
+            self.send_error(404)
+            return
+        mime, _ = mimetypes.guess_type(safe_path)
+        with open(safe_path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/state":
+            self._send_json(build_snapshot())
+            return
+        if path == "/api/trades":
+            snap = build_snapshot()
+            self._send_json({"live": snap["live_trades"], "backtest": snap["backtest_trades"]})
+            return
+        if path == "/api/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                while True:
+                    payload = json.dumps(build_snapshot())
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(3)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+        target = "index.html" if path == "/" else path
+        self._serve_file(target)
+
+
+def main():
+    cfg = _load_json(CONFIG_PATH, {})
+    dash_cfg = cfg.get("dashboard", {})
+    host = dash_cfg.get("host", "127.0.0.1")
+    port = int(dash_cfg.get("port", 8081))
+    server = ThreadingHTTPServer((host, port), DashboardHandler)
+    print(f"ASTERUSDT Scalping Dashboard berjalan di http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nDashboard dihentikan.")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
