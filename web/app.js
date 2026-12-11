@@ -180,6 +180,23 @@ function updateUI(snap) {
 
   $("kpi-equity").textContent = `$${acc.equity.toFixed(2)}`;
   $("kpi-peak").textContent = `Peak: $${acc.peak_equity.toFixed(2)} | DD: ${acc.drawdown_pct.toFixed(1)}%`;
+
+  const perf = snap.performance || {};
+  const wr = Number(perf.win_rate_pct || 0);
+  const wrEl = $("kpi-winrate");
+  wrEl.textContent = `${wr.toFixed(2)}%`;
+  wrEl.className = "card-value " + (perf.total_trades ? (wr >= 50 ? "pos-num" : "neg-num") : "");
+  const srcLabel = perf.source === "LIVE" ? "Live" : perf.source === "BACKTEST" ? "Backtest" : "-";
+  $("kpi-winrate-sub").textContent = `${perf.wins || 0}W / ${perf.losses || 0}L (${perf.total_trades || 0} trade) | PF ${Number(perf.profit_factor || 0).toFixed(2)} | ${srcLabel}`;
+
+  const gp = Number(perf.growth_pct || 0);
+  const gu = Number(perf.growth_usdt || 0);
+  const gm = Number(perf.multiplier || 1);
+  const grEl = $("kpi-growth");
+  grEl.textContent = `${gp >= 0 ? "+" : ""}${gp.toFixed(2)}% (${gm.toFixed(2)}x)`;
+  grEl.className = "card-value " + (gp >= 0 ? "pos-num" : "neg-num");
+  $("kpi-growth-sub").textContent = `$${Number(perf.initial_asset || 0).toFixed(2)} → $${Number(perf.current_asset || 0).toFixed(2)} (${gu >= 0 ? "+" : "-"}$${Math.abs(gu).toFixed(2)}) | ${srcLabel}`;
+
   $("kpi-risk").textContent = `${acc.effective_risk_pct.toFixed(1)}%`;
   $("kpi-lev").textContent = `Margin/Entry: $${acc.min_entry_margin.toFixed(2)}–$${acc.max_entry_margin.toFixed(2)} | Maks ${acc.max_leverage}x Isolated`;
 

@@ -32,15 +32,19 @@ def _load_json(path, default=None):
         return default
 
 
-def _read_csv_tail(path, limit=50):
+def _read_csv_all(path):
     if not os.path.exists(path):
         return []
     try:
         with open(path, encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
-        return rows[-limit:][::-1]
+            return list(csv.DictReader(f))
     except OSError:
         return []
+
+
+def _read_csv_tail(path, limit=50):
+    rows = _read_csv_all(path)
+    return rows[-limit:][::-1]
 
 
 def _read_log_tail(path, lines=40):
@@ -107,8 +111,10 @@ def build_snapshot():
     cfg = _load_json(CONFIG_PATH, {})
     state = _load_json(STATE_FILE, {}) or {}
     bt_summary = _load_json(os.path.join(RESULTS_DIR, "aster_summary.json"), None)
-    live_trades = _read_csv_tail(os.path.join(LOG_DIR, "trades_live.csv"), limit=40)
-    bt_trades = _read_csv_tail(os.path.join(RESULTS_DIR, "aster_trades.csv"), limit=40)
+    all_live_trades = _read_csv_all(os.path.join(LOG_DIR, "trades_live.csv"))
+    all_bt_trades = _read_csv_all(os.path.join(RESULTS_DIR, "aster_trades.csv"))
+    live_trades = all_live_trades[-40:][::-1]
+    bt_trades = all_bt_trades[-40:][::-1]
     logs = _read_log_tail(os.path.join(LOG_DIR, "live.log"), lines=35)
 
     bot_live = _state_is_fresh(state, max_age_sec=35)
@@ -139,6 +145,50 @@ def build_snapshot():
     mult = (equity / initial_eq) if initial_eq > 0 else 1.0
     min_entry_margin = equity * (float(risk_cfg.get("min_margin_pct", 30.0)) / 100.0)
     max_entry_margin = equity * (float(risk_cfg.get("max_margin_pct", 50.0)) / 100.0)
+
+    # Ringkasan Win Rate & Growth Asset (prioritas Live jika sudah ada trade, fallback Backtest)
+    if all_live_trades:
+        pnls = [float(t.get("net_pnl", 0.0)) for t in all_live_trades]
+        wins = sum(1 for p in pnls if p > 0)
+        losses = len(pnls) - wins
+        gw = sum(p for p in pnls if p > 0)
+        gl = abs(sum(p for p in pnls if p <= 0))
+        pf = round(gw / gl, 2) if gl > 0 else 99.9
+        start_asset = max(float(all_live_trades[0].get("equity_after", initial_eq)) - pnls[0], 0.01)
+        cur_asset = equity
+        perf_source = "LIVE"
+    elif bt_summary:
+        total_bt = int(bt_summary.get("total_trades", 0))
+        wins = sum(1 for t in all_bt_trades if float(t.get("net_pnl", 0.0)) > 0)
+        losses = max(0, total_bt - wins)
+        pf = float(bt_summary.get("profit_factor", 0.0))
+        start_asset = float(bt_summary.get("initial_equity", initial_eq))
+        cur_asset = float(bt_summary.get("final_equity", start_asset))
+        perf_source = "BACKTEST"
+    else:
+        wins, losses, pf = 0, 0, 0.0
+        start_asset, cur_asset = initial_eq, equity
+        perf_source = "NONE"
+
+    total_perf_trades = wins + losses
+    win_rate_pct = round((wins / total_perf_trades) * 100.0, 2) if total_perf_trades > 0 else 0.0
+    growth_usdt = round(cur_asset - start_asset, 2)
+    growth_pct = round(((cur_asset - start_asset) / start_asset) * 100.0, 2) if start_asset > 0 else 0.0
+    growth_mult = round(cur_asset / start_asset, 2) if start_asset > 0 else 1.0
+
+    performance = {
+        "source": perf_source,
+        "total_trades": total_perf_trades,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": win_rate_pct,
+        "profit_factor": pf,
+        "initial_asset": round(start_asset, 2),
+        "current_asset": round(cur_asset, 2),
+        "growth_usdt": growth_usdt,
+        "growth_pct": growth_pct,
+        "multiplier": growth_mult,
+    }
 
     # Bangun kurva ekuitas: prioritaskan live trades bila tersedia, atau dari backtest
     curve_src = list(reversed(live_trades)) if live_trades else list(reversed(bt_trades))
@@ -182,6 +232,7 @@ def build_snapshot():
             "reason": "OK",
         },
         "position": state.get("position"),
+        "performance": performance,
         "radar": radar,
         "backtest_summary": bt_summary,
         "live_trades": live_trades,
