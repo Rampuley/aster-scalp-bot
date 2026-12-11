@@ -62,20 +62,17 @@ def _fetch_public_radar(cfg):
 
     client = BinanceFutures(cfg["live"]["base_url"])
     symbol = cfg["symbol"]
-    raw_15m = client.klines(symbol, "15m", limit=250)
-    raw_1h = client.klines(symbol, "1h", limit=100)
-    raw_4h = client.klines(symbol, "4h", limit=70)
+    raw_1h = client.klines(symbol, "1h", limit=220)
+    raw_4h = client.klines(symbol, "4h", limit=90)
 
-    df_15m_all = klines_from_binance_rest(raw_15m)
-    df_15m = df_15m_all.iloc[:-1] if len(df_15m_all) > 2 else df_15m_all
-    df_1h = klines_from_binance_rest(raw_1h)
-    df_1h = df_1h.iloc[:-1] if len(df_1h) > 2 else df_1h
+    df_1h_all = klines_from_binance_rest(raw_1h)
+    df_1h = df_1h_all.iloc[:-1] if len(df_1h_all) > 2 else df_1h_all
     df_4h = klines_from_binance_rest(raw_4h)
     df_4h = df_4h.iloc[:-1] if len(df_4h) > 2 else df_4h
 
-    price = float(df_15m_all["close"].iloc[-1]) if not df_15m_all.empty else 0.0
+    price = float(df_1h_all["close"].iloc[-1]) if not df_1h_all.empty else 0.0
     htf = compute_htf_bias(df_1h, df_4h)
-    feat = prepare_entry_features(df_15m, cfg["strategy"])
+    feat = prepare_entry_features(df_1h, cfg["strategy"])
     radar_entry = inspect_entry_setups(feat, htf, cfg["strategy"], cfg["exits"])
 
     payload = {
@@ -131,13 +128,17 @@ def build_snapshot():
                 "error": str(e),
             }
 
-    initial_eq = float(cfg.get("backtest", {}).get("initial_equity", 100.0))
+    initial_eq = float(cfg.get("backtest", {}).get("initial_equity", 10.0))
     equity = float(state.get("equity", initial_eq))
     peak_equity = float(state.get("peak_equity", equity))
-    eff_risk = effective_risk_pct(equity, peak_equity, cfg.get("risk", {}))
+    risk_cfg = cfg.get("risk", {})
+    eff_risk = effective_risk_pct(equity, peak_equity, risk_cfg)
     dd_pct = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
     target_2x = initial_eq * 2.0
+    target_4x = initial_eq * 4.0
     mult = (equity / initial_eq) if initial_eq > 0 else 1.0
+    min_entry_margin = equity * (float(risk_cfg.get("min_margin_pct", 30.0)) / 100.0)
+    max_entry_margin = equity * (float(risk_cfg.get("max_margin_pct", 50.0)) / 100.0)
 
     # Bangun kurva ekuitas: prioritaskan live trades bila tersedia, atau dari backtest
     curve_src = list(reversed(live_trades)) if live_trades else list(reversed(bt_trades))
@@ -167,7 +168,11 @@ def build_snapshot():
             "max_leverage": cfg.get("risk", {}).get("max_leverage", 15),
             "multiplier": round(mult, 2),
             "target_2x_usdt": round(target_2x, 2),
+            "target_4x_usdt": round(target_4x, 2),
             "progress_2x_pct": round(min(100.0, max(0.0, (equity - initial_eq) / max(initial_eq, 1e-6) * 100.0)), 1),
+            "progress_4x_pct": round(min(100.0, max(0.0, (equity - initial_eq) / max(initial_eq * 3.0, 1e-6) * 100.0)), 1),
+            "min_entry_margin": round(min_entry_margin, 2),
+            "max_entry_margin": round(max_entry_margin, 2),
         },
         "guard": state.get("guard") or {
             "daily_r": 0.0,

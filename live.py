@@ -159,16 +159,14 @@ class AsterLiveBot:
 
     def fetch_market_frames(self):
         live_cfg = self.cfg["live"]
-        raw_15m = self.client.klines(self.symbol, "15m", limit=int(live_cfg.get("kline_15m_limit", 300)))
-        raw_1h = self.client.klines(self.symbol, "1h", limit=int(live_cfg.get("kline_1h_limit", 120)))
-        raw_4h = self.client.klines(self.symbol, "4h", limit=int(live_cfg.get("kline_4h_limit", 80)))
+        raw_1h = self.client.klines(self.symbol, "1h", limit=int(live_cfg.get("kline_1h_limit", 260)))
+        raw_4h = self.client.klines(self.symbol, "4h", limit=int(live_cfg.get("kline_4h_limit", 100)))
 
-        df_15m_all = klines_from_binance_rest(raw_15m)
-        df_1h = _drop_forming_candle(klines_from_binance_rest(raw_1h))
+        df_1h_all = klines_from_binance_rest(raw_1h)
         df_4h = _drop_forming_candle(klines_from_binance_rest(raw_4h))
-        df_15m = _drop_forming_candle(df_15m_all)
-        live_price = float(df_15m_all["close"].iloc[-1]) if not df_15m_all.empty else 0.0
-        return df_15m, df_1h, df_4h, live_price
+        df_1h = _drop_forming_candle(df_1h_all)
+        live_price = float(df_1h_all["close"].iloc[-1]) if not df_1h_all.empty else 0.0
+        return df_1h, df_4h, live_price
 
     def _replace_stop_order(self, close_side, stop_price):
         tick = float(self.cfg["spec"]["tick_size"])
@@ -186,7 +184,23 @@ class AsterLiveBot:
             close_position=True,
         )
 
-    def _reconcile_position(self, df_5m_feat, now_utc):
+    def _replace_tp_order(self, close_side, tp_price):
+        tick = float(self.cfg["spec"]["tick_size"])
+        open_orders = self.client.open_conditional_orders(self.symbol)
+        for o in open_orders:
+            if o.get("orderType") == "TAKE_PROFIT_MARKET" or o.get("type") == "TAKE_PROFIT_MARKET":
+                algo_id = o.get("algoId")
+                if algo_id is not None:
+                    self.client.cancel_conditional(self.symbol, algo_id)
+        self.client.conditional_order(
+            self.symbol,
+            close_side,
+            "TAKE_PROFIT_MARKET",
+            fmt_price(tp_price, tick),
+            close_position=True,
+        )
+
+    def _reconcile_position(self, df_feat, now_utc):
         if not self.has_auth() or self.dry_run:
             return
 
@@ -249,9 +263,27 @@ class AsterLiveBot:
                     log.info("TP1 tercapai -> SL digeser ke breakeven %.4f", new_sl)
                     notify.send(f"[ASTER] TP1 hit! SL -> breakeven {new_sl:.4f}")
 
-            # Update Chandelier Trailing Stop jika TP1 sudah hit dan ada candle 5m baru
-            if not df_5m_feat.empty:
-                last_row = df_5m_feat.iloc[-1]
+            # Update target BB Mid dinamis saat ada candle 1h baru yang sudah tutup
+            if saved.get("use_bb_mid_tp") and not df_feat.empty:
+                latest_bar_ms = int(df_feat.index[-1].timestamp() * 1000)
+                if latest_bar_ms > int(saved.get("last_tp_bar_ms", 0)):
+                    bb_mid = float(df_feat.iloc[-1]["bb_mid"])
+                    mark_px = float(live_pos["mark_price"])
+                    if (side == "LONG" and mark_px >= bb_mid) or (side == "SHORT" and mark_px <= bb_mid):
+                        log.info("Mark %.4f melewati BB Mid %.4f -> tutup posisi profit", mark_px, bb_mid)
+                        self.client.cancel_all_conditional(self.symbol)
+                        self.client.market_order(self.symbol, close_side, fmt_qty(live_pos["qty"], float(self.cfg["spec"]["qty_step"])), reduce_only=True)
+                        return
+                    new_tp = round_to_tick(bb_mid, tick)
+                    if abs(new_tp - float(saved["tp2_price"])) >= 2 * tick:
+                        self._replace_tp_order(close_side, new_tp)
+                        saved["tp2_price"] = new_tp
+                        log.info("Target BB Mid diperbarui ke %.4f", new_tp)
+                    saved["last_tp_bar_ms"] = latest_bar_ms
+
+            # Update Chandelier Trailing Stop jika TP1 sudah hit dan ada candle baru
+            if not df_feat.empty:
+                last_row = df_feat.iloc[-1]
                 saved["highest_high"] = max(float(saved.get("highest_high", last_row["high"])), float(last_row["high"]))
                 saved["lowest_low"] = min(float(saved.get("lowest_low", last_row["low"])), float(last_row["low"]))
                 if saved.get("tp1_hit") and float(last_row["atr14"]) > 0:
@@ -271,7 +303,7 @@ class AsterLiveBot:
                         log.info("Chandelier Trailing SL diperbarui ke %.4f", cand)
 
             # Time-stop jika stagnan melebihi max_hold_bars sebelum TP1
-            max_hold_min = int(exit_cfg.get("max_hold_bars", 48)) * 15
+            max_hold_min = int(exit_cfg.get("max_hold_bars", 48)) * 60
             held_min = (int(time.time() * 1000) - int(saved["entry_ms"])) / 60_000.0
             if not saved.get("tp1_hit") and held_min >= max_hold_min:
                 log.info("Time-stop tercapai (%.0f menit) -> tutup posisi ASTERUSDT", held_min)
@@ -308,9 +340,17 @@ class AsterLiveBot:
         stop_dist = abs(sig["entry_ref"] - sig["stop_price"])
         stop_px = round_to_tick(fill_price - stop_dist if side == "LONG" else fill_price + stop_dist, tick)
         tp1_r = float(sig.get("tp1_r", exit_cfg.get("partial_at_r", 1.2)))
-        tp2_r = float(sig.get("tp2_r", exit_cfg.get("take_profit_r", 2.5)))
+        tp2_r = float(sig.get("tp2_r", exit_cfg.get("take_profit_r", 2.2)))
         tp1_px = round_to_tick(fill_price + tp1_r * stop_dist if side == "LONG" else fill_price - tp1_r * stop_dist, tick)
-        tp2_px = round_to_tick(fill_price + tp2_r * stop_dist if side == "LONG" else fill_price - tp2_r * stop_dist, tick)
+        use_bb_mid = bool(sig.get("use_bb_mid_tp"))
+        if use_bb_mid:
+            bb_mid_px = round_to_tick(float(sig["bb_mid"]), tick)
+            if (side == "LONG" and bb_mid_px > fill_price * 1.003) or (side == "SHORT" and bb_mid_px < fill_price * 0.997):
+                tp2_px = bb_mid_px
+            else:
+                tp2_px = round_to_tick(fill_price + 0.8 * stop_dist if side == "LONG" else fill_price - 0.8 * stop_dist, tick)
+        else:
+            tp2_px = round_to_tick(fill_price + tp2_r * stop_dist if side == "LONG" else fill_price - tp2_r * stop_dist, tick)
 
         try:
             self.client.conditional_order(
@@ -355,6 +395,8 @@ class AsterLiveBot:
             "stop_price": stop_px,
             "tp1_price": tp1_px,
             "tp2_price": tp2_px,
+            "use_bb_mid_tp": use_bb_mid,
+            "last_tp_bar_ms": int(self.state.get("last_bar_ms", 0)),
             "roe_pct": 0.0,
             "unrealized_pnl": 0.0,
             "highest_high": fill_price,
@@ -372,9 +414,9 @@ class AsterLiveBot:
     def run_cycle(self):
         self.cfg = load_config()
         now_utc = datetime.now(timezone.utc)
-        df_15m, df_1h, df_4h, live_price = self.fetch_market_frames()
+        df_1h, df_4h, live_price = self.fetch_market_frames()
         htf = compute_htf_bias(df_1h, df_4h)
-        df_feat = prepare_entry_features(df_15m, self.cfg["strategy"])
+        df_feat = prepare_entry_features(df_1h, self.cfg["strategy"])
         radar_entry = inspect_entry_setups(df_feat, htf, self.cfg["strategy"], self.cfg["exits"])
 
         if self.has_auth() and not self.dry_run:
@@ -386,7 +428,7 @@ class AsterLiveBot:
 
         self._reconcile_position(df_feat, now_utc)
 
-        last_bar_ms = int(df_15m.index[-1].timestamp() * 1000) if not df_15m.empty else 0
+        last_bar_ms = int(df_1h.index[-1].timestamp() * 1000) if not df_1h.empty else 0
         is_new_bar = last_bar_ms > int(self.state.get("last_bar_ms", 0))
         if is_new_bar:
             self.guard.tick_bar(now_utc)
@@ -397,7 +439,7 @@ class AsterLiveBot:
         sizing = None
         if self.state.get("position") is None and is_new_bar:
             sig = evaluate_entry_bar(
-                df_feat, len(df_feat) - 1, htf["bias"],
+                df_feat, len(df_feat) - 1, htf,
                 self.cfg["strategy"], self.cfg["exits"]
             )
             if sig is not None:

@@ -20,9 +20,9 @@ def round_to_tick(price, tick):
 
 def effective_risk_pct(equity, peak_equity, risk_cfg):
     """Hitung persentase risiko efektif dengan drawdown throttle otomatis."""
-    base_risk = float(risk_cfg.get("risk_per_trade_pct", 2.5))
-    throttled_risk = float(risk_cfg.get("throttled_risk_pct", 1.5))
-    dd_limit = float(risk_cfg.get("dd_throttle_pct", 10.0))
+    base_risk = float(risk_cfg.get("risk_per_trade_pct", 10.5))
+    throttled_risk = float(risk_cfg.get("throttled_risk_pct", 5.8))
+    dd_limit = float(risk_cfg.get("dd_throttle_pct", 15.0))
 
     if peak_equity > 0 and equity < peak_equity:
         dd_pct = ((peak_equity - equity) / peak_equity) * 100.0
@@ -32,7 +32,7 @@ def effective_risk_pct(equity, peak_equity, risk_cfg):
 
 
 def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
-    """Hitung ukuran posisi ASTERUSDT berbasis compounding risiko & leverage aman."""
+    """Hitung ukuran posisi ASTERUSDT dengan koridor margin 30%–50% ekuitas (target 40%)."""
     stop_dist = abs(entry - stop)
     if equity <= 0 or entry <= 0 or stop_dist <= 0:
         return None
@@ -43,12 +43,22 @@ def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
     max_leverage = int(risk_cfg.get("max_leverage", 15))
     max_stop_roe_pct = float(risk_cfg.get("max_stop_roe_pct", 55.0))
 
+    min_margin_pct = float(risk_cfg.get("min_margin_pct", 30.0))
+    target_margin_pct = float(risk_cfg.get("target_margin_pct", 40.0))
+    max_margin_pct = float(risk_cfg.get("max_margin_pct", 50.0))
+
+    min_m = equity * (min_margin_pct / 100.0)
+    target_m = equity * (target_margin_pct / 100.0)
+    max_m = equity * (max_margin_pct / 100.0)
+
     risk_pct = effective_risk_pct(equity, peak_equity, risk_cfg)
     risk_usdt = equity * (risk_pct / 100.0)
-    raw_qty = risk_usdt / stop_dist
 
-    max_notional_allowed = equity * max_leverage * 0.85
-    capped_qty = min(raw_qty, max_notional_allowed / entry)
+    stop_pct = stop_dist / entry
+    safe_max_lev = int(math.floor(max_stop_roe_pct / max(stop_pct * 100.0, 0.05)))
+    safe_max_lev = max(1, min(max_leverage, safe_max_lev))
+
+    capped_qty = min(risk_usdt / stop_dist, (max_m * safe_max_lev) / entry)
     qty = floor_to_step(capped_qty, qty_step)
     if qty_step >= 1:
         qty = int(round(qty))
@@ -59,22 +69,17 @@ def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
     if qty < min_qty or notional < min_notional:
         return None
 
-    stop_pct = stop_dist / entry
-    safe_max_lev = int(math.floor(max_stop_roe_pct / max(stop_pct * 100.0, 0.05)))
-    safe_max_lev = max(1, min(max_leverage, safe_max_lev))
-
-    max_margin_budget = equity * 0.85
-    needed_lev = int(math.ceil(notional / max_margin_budget))
-    if needed_lev > safe_max_lev:
+    lo_lev = max(1, int(math.ceil(notional / max_m)))
+    hi_lev = min(safe_max_lev, max(lo_lev, int(math.floor(notional / max(min_m, 0.01)))))
+    if lo_lev > safe_max_lev:
         return None
 
-    # Pilih leverage integer terendah yang menjaga margin <= 85% ekuitas dan stop ROE aman
-    leverage = max(1, needed_lev)
+    leverage = min(range(lo_lev, hi_lev + 1), key=lambda lv: abs((notional / lv) - target_m))
     margin_used = notional / leverage
     actual_risk_usdt = qty * stop_dist
     stop_roe_pct = (actual_risk_usdt / margin_used) * 100.0 if margin_used > 0 else 0.0
 
-    if stop_roe_pct > max_stop_roe_pct + 0.5:
+    if margin_used > max_m * 1.02 or stop_roe_pct > max_stop_roe_pct + 0.5:
         return None
 
     return {

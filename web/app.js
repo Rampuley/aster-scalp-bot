@@ -11,7 +11,7 @@ function renderSetups(setups) {
   if (!setups || setups.length === 0) {
     const empty = document.createElement("div");
     empty.className = "muted";
-    empty.textContent = "Data candle 15m belum mencukupi.";
+    empty.textContent = "Data candle 1H belum mencukupi.";
     container.appendChild(empty);
     return;
   }
@@ -35,7 +35,7 @@ function renderPosition(pos) {
   if (!pos) {
     setPill(badge, "TIDAK ADA POSISI");
     body.className = "pos-empty";
-    body.textContent = "Menunggu sinyal scalping 15m ASTERUSDT...";
+    body.textContent = "Menunggu sinyal 1H ASTERUSDT...";
     return;
   }
   setPill(badge, pos.side);
@@ -175,13 +175,13 @@ function updateUI(snap) {
   $("adx-1h").textContent = Number(htf.adx_1h || 0).toFixed(1);
 
   const acc = snap.account;
-  $("goal-text").textContent = `${acc.multiplier.toFixed(2)}x ($${acc.equity.toFixed(2)} / $${acc.target_2x_usdt.toFixed(2)})`;
-  $("goal-bar").style.width = `${acc.progress_2x_pct}%`;
+  $("goal-text").textContent = `${acc.multiplier.toFixed(2)}x ($${acc.equity.toFixed(2)} | 2x: $${acc.target_2x_usdt.toFixed(0)} | 4x: $${acc.target_4x_usdt.toFixed(0)})`;
+  $("goal-bar").style.width = `${acc.progress_4x_pct}%`;
 
   $("kpi-equity").textContent = `$${acc.equity.toFixed(2)}`;
   $("kpi-peak").textContent = `Peak: $${acc.peak_equity.toFixed(2)} | DD: ${acc.drawdown_pct.toFixed(1)}%`;
   $("kpi-risk").textContent = `${acc.effective_risk_pct.toFixed(1)}%`;
-  $("kpi-lev").textContent = `Maks Leverage: ${acc.max_leverage}x Isolated`;
+  $("kpi-lev").textContent = `Margin/Entry: $${acc.min_entry_margin.toFixed(2)}–$${acc.max_entry_margin.toFixed(2)} | Maks ${acc.max_leverage}x Isolated`;
 
   const guard = snap.guard || {};
   $("kpi-guard").textContent = `${Number(guard.daily_r || 0).toFixed(2)}R`;

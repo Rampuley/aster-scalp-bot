@@ -7,43 +7,50 @@
     "tick_size": 0.0001
   },
   "timeframes": {
-    "entry": "15m",
+    "entry": "1h",
     "mid": "1h",
     "high": "4h"
   },
   "risk": {
-    "risk_per_trade_pct": 2.5,
-    "dd_throttle_pct": 10.0,
-    "throttled_risk_pct": 1.5,
+    "risk_per_trade_pct": 10.5,
+    "dd_throttle_pct": 15.0,
+    "throttled_risk_pct": 5.8,
+    "min_margin_pct": 30.0,
+    "target_margin_pct": 40.0,
+    "max_margin_pct": 50.0,
     "max_leverage": 15,
     "max_stop_roe_pct": 55.0,
-    "daily_loss_limit_r": 4.0,
-    "max_consecutive_losses": 3,
-    "cooldown_bars_after_sl": 3
+    "daily_loss_limit_r": 3.0,
+    "max_consecutive_losses": 2,
+    "cooldown_bars_after_sl": 2
   },
   "strategy": {
-    "min_stop_pct": 0.8,
-    "max_stop_pct": 5.5,
+    "min_stop_pct": 1.8,
+    "max_stop_pct": 8.5,
     "atr_stop_mult": 2.2,
     "bb_period": 20,
     "climax_bb_mult": 2.5,
-    "climax_rsi_long": 26.0,
-    "climax_rsi_short": 74.0,
+    "climax_rsi_long": 30.0,
+    "climax_rsi_short": 70.0,
     "climax_rvol_min": 1.5,
-    "snapback_bb_mult": 2.2,
-    "snapback_rsi_long": 28.0,
-    "snapback_rsi_short": 72.0,
-    "snapback_adx_max": 35.0,
+    "climax_max_against_4h_adx": 32.0,
+    "fade_bb_mult": 2.2,
+    "fade_rsi_long": 35.0,
+    "fade_rsi_short": 65.0,
+    "sweep_lookback": 12,
+    "sweep_rsi_long": 42.0,
+    "sweep_rsi_short": 58.0,
+    "min_mid_distance_pct": 0.4,
     "enabled_setups": [
       "climax_reversal",
-      "range_snapback"
+      "trend_dip_fade",
+      "liquidity_sweep"
     ]
   },
   "exits": {
     "partial_at_r": 1.2,
     "partial_fraction": 0.0,
-    "take_profit_r": 2.5,
-    "snapback_tp_r": 1.8,
+    "take_profit_r": 2.2,
     "breakeven_buffer_pct": 0.15,
     "chandelier_atr_mult": 2.2,
     "max_hold_bars": 48
@@ -54,16 +61,15 @@
     "funding_pct_per_8h": 0.01
   },
   "backtest": {
-    "start": "2026-01-01",
-    "end": "2026-03-31",
-    "initial_equity": 100.0
+    "start": "2025-10-15",
+    "end": "2026-11-30",
+    "initial_equity": 10.0
   },
   "live": {
     "base_url": "https://testnet.binancefuture.com",
-    "check_every_sec": 15,
-    "kline_15m_limit": 300,
-    "kline_1h_limit": 120,
-    "kline_4h_limit": 80
+    "check_every_sec": 20,
+    "kline_1h_limit": 260,
+    "kline_4h_limit": 100
   },
   "dashboard": {
     "host": "127.0.0.1",

@@ -70,20 +70,18 @@ def run_backtest(cfg, start, end, initial_equity):
     max_hold_bars = int(exit_cfg.get("max_hold_bars", 48))
 
     warmup_start = (datetime.strptime(start, "%Y-%m-%d") - timedelta(days=15)).strftime("%Y-%m-%d")
-    df_5m = load_klines(symbol, "5m", warmup_start, end)
-    df_15m = resample_ohlcv(df_5m, "15min")
-    df_1h = resample_ohlcv(df_5m, "1h")
-    df_4h = resample_ohlcv(df_5m, "4h")
+    df_1h = load_klines(symbol, "1h", warmup_start, end)
+    df_4h = resample_ohlcv(df_1h, "4h")
 
-    feat, signals = build_signal_series(df_15m, df_1h, df_4h, strat_cfg, exit_cfg)
+    feat, signals = build_signal_series(df_1h, df_4h, strat_cfg, exit_cfg)
     start_ts = pd.Timestamp(start, tz="UTC")
 
     equity = float(initial_equity)
     peak_equity = equity
     guard = RiskGuard(
-        daily_loss_limit_r=risk_cfg.get("daily_loss_limit_r", 4.0),
-        max_consecutive_losses=risk_cfg.get("max_consecutive_losses", 3),
-        cooldown_bars_after_sl=risk_cfg.get("cooldown_bars_after_sl", 3),
+        daily_loss_limit_r=risk_cfg.get("daily_loss_limit_r", 3.0),
+        max_consecutive_losses=risk_cfg.get("max_consecutive_losses", 2),
+        cooldown_bars_after_sl=risk_cfg.get("cooldown_bars_after_sl", 2),
     )
 
     trades = []
@@ -96,6 +94,7 @@ def run_backtest(cfg, start, end, initial_equity):
     lows = feat["low"].to_numpy()
     closes = feat["close"].to_numpy()
     atrs = feat["atr14"].to_numpy()
+    bb_mids = feat["bb_mid"].to_numpy()
 
     for i in range(len(feat)):
         ts = timestamps[i]
@@ -124,6 +123,15 @@ def run_backtest(cfg, start, end, initial_equity):
             side = pos["side"]
             closed_reason = None
             exit_px = None
+
+            # Perbarui target dinamis BB Mid dari candle 1h terakhir yang sudah tutup (tanpa look-ahead)
+            if pos.get("use_bb_mid_tp") and i > 0 and pd.notna(bb_mids[i - 1]):
+                dyn_tp = round_to_tick(float(bb_mids[i - 1]), tick)
+                if side == "LONG" and dyn_tp <= bar_open:
+                    dyn_tp = bar_open
+                elif side == "SHORT" and dyn_tp >= bar_open:
+                    dyn_tp = bar_open
+                pos["tp2"] = dyn_tp
 
             # Cek Stop Loss terlebih dahulu (konservatif)
             sl_hit = (bar_low <= pos["stop"]) if side == "LONG" else (bar_high >= pos["stop"])
@@ -182,6 +190,7 @@ def run_backtest(cfg, start, end, initial_equity):
                     "score": pos["score"],
                     "qty": pos["init_qty"],
                     "leverage": pos["leverage"],
+                    "margin_used": pos["margin_used"],
                     "risk_pct": pos["risk_pct"],
                     "entry_price": round(pos["entry"], 5),
                     "exit_price": round(exit_px, 5),
@@ -212,12 +221,24 @@ def run_backtest(cfg, start, end, initial_equity):
                 if allowed and equity > min_notional:
                     side = sig["side"]
                     tp1_r = float(sig.get("tp1_r", exit_cfg.get("partial_at_r", 1.2)))
-                    tp2_r = float(sig.get("tp2_r", exit_cfg.get("take_profit_r", 2.5)))
+                    tp2_r = float(sig.get("tp2_r", exit_cfg.get("take_profit_r", 2.2)))
                     entry_px = _apply_slippage(bar_open, side, True, slip_frac)
+                    min_mid_frac = float(strat_cfg.get("min_mid_distance_pct", 0.4)) / 100.0
+                    use_bb_mid = bool(sig.get("use_bb_mid_tp"))
+                    if use_bb_mid:
+                        bb_mid_val = float(sig["bb_mid"])
+                        if (side == "LONG" and bb_mid_val <= entry_px * (1.0 + min_mid_frac)) or (
+                            side == "SHORT" and bb_mid_val >= entry_px * (1.0 - min_mid_frac)
+                        ):
+                            continue
+
                     stop_dist = abs(sig["entry_ref"] - sig["stop_price"])
                     stop_px = round_to_tick(entry_px - stop_dist if side == "LONG" else entry_px + stop_dist, tick)
                     tp1_px = round_to_tick(entry_px + tp1_r * stop_dist if side == "LONG" else entry_px - tp1_r * stop_dist, tick)
-                    tp2_px = round_to_tick(entry_px + tp2_r * stop_dist if side == "LONG" else entry_px - tp2_r * stop_dist, tick)
+                    if use_bb_mid:
+                        tp2_px = round_to_tick(float(sig["bb_mid"]), tick)
+                    else:
+                        tp2_px = round_to_tick(entry_px + tp2_r * stop_dist if side == "LONG" else entry_px - tp2_r * stop_dist, tick)
 
                     sizing = calc_compounding_size(equity, peak_equity, entry_px, stop_px, spec, risk_cfg)
                     if sizing is not None:
@@ -240,11 +261,13 @@ def run_backtest(cfg, start, end, initial_equity):
                             "stop": stop_px,
                             "tp1": tp1_px,
                             "tp2": tp2_px,
+                            "use_bb_mid_tp": use_bb_mid,
                             "init_qty": qty,
                             "rem_qty": qty,
                             "partial_qty": half_qty,
                             "tp1_hit": False,
                             "leverage": sizing["leverage"],
+                            "margin_used": sizing["margin_used"],
                             "risk_pct": sizing["risk_pct"],
                             "risk_usdt": sizing["risk_usdt"],
                             "entry_fee": entry_fee,
@@ -328,7 +351,8 @@ def _plot_equity(eq_df, summary, out_path):
 
     ax1.plot(eq_df["time"], eq_df["equity"], color="#22d3ee", linewidth=1.8, label="Ekuitas (USDT)")
     ax1.axhline(summary["initial_equity"], color="#64748b", linestyle="--", linewidth=1.0, label="Modal Awal")
-    ax1.axhline(summary["initial_equity"] * 2.0, color="#10b981", linestyle=":", linewidth=1.1, label="Target 2x")
+    ax1.axhline(summary["initial_equity"] * 2.0, color="#10b981", linestyle=":", linewidth=1.2, label="Target 2x")
+    ax1.axhline(summary["initial_equity"] * 4.0, color="#f59e0b", linestyle=":", linewidth=1.2, label="Target 4x")
     ax1.set_title(
         f"ASTERUSDT Scalping Compounding ({summary['start']} s/d {summary['end']}) | "
         f"Return: {summary['total_return_pct']:+.1f}% ({summary['multiplier']:.2f}x) | "
