@@ -10,7 +10,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from binance_client import BinanceFutures
 from data import klines_from_binance_rest
 from risk import effective_risk_pct
-from strategy import compute_htf_bias, inspect_entry_setups, prepare_entry_features
+from strategy import (
+    compute_htf_bias,
+    inspect_entry_setups,
+    prepare_15m_features,
+    prepare_entry_features,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -58,38 +63,50 @@ def _read_log_tail(path, lines=40):
         return []
 
 
-def _fetch_public_radar(cfg):
-    """Ambil data publik ASTERUSDT Testnet (di-cache 5 detik agar responsif)."""
+def _fetch_public_radars(cfg):
+    """Ambil data publik ASTERUSDT & XAUUSDT Testnet (di-cache 5 detik)."""
     now = time.time()
     if _MARKET_CACHE["data"] is not None and (now - _MARKET_CACHE["ts"]) < 5.0:
         return _MARKET_CACHE["data"]
 
     client = BinanceFutures(cfg["live"]["base_url"])
-    symbol = cfg["symbol"]
-    raw_1h = client.klines(symbol, "1h", limit=220)
-    raw_4h = client.klines(symbol, "4h", limit=90)
+    symbols_cfg = cfg.get("symbols") or {cfg["symbol"]: cfg["spec"]}
+    radars = {}
+    for symbol, spec in symbols_cfg.items():
+        raw_15m = client.klines(symbol, "15m", limit=200)
+        raw_1h = client.klines(symbol, "1h", limit=200)
+        raw_4h = client.klines(symbol, "4h", limit=90)
 
-    df_1h_all = klines_from_binance_rest(raw_1h)
-    df_1h = df_1h_all.iloc[:-1] if len(df_1h_all) > 2 else df_1h_all
-    df_4h = klines_from_binance_rest(raw_4h)
-    df_4h = df_4h.iloc[:-1] if len(df_4h) > 2 else df_4h
+        df_15m_all = klines_from_binance_rest(raw_15m)
+        df_15m = df_15m_all.iloc[:-1] if len(df_15m_all) > 2 else df_15m_all
+        df_1h = klines_from_binance_rest(raw_1h)
+        df_1h = df_1h.iloc[:-1] if len(df_1h) > 2 else df_1h
+        df_4h = klines_from_binance_rest(raw_4h)
+        df_4h = df_4h.iloc[:-1] if len(df_4h) > 2 else df_4h
 
-    price = float(df_1h_all["close"].iloc[-1]) if not df_1h_all.empty else 0.0
-    htf = compute_htf_bias(df_1h, df_4h)
-    feat = prepare_entry_features(df_1h, cfg["strategy"])
-    radar_entry = inspect_entry_setups(feat, htf, cfg["strategy"], cfg["exits"])
+        price = float(df_15m_all["close"].iloc[-1]) if not df_15m_all.empty else 0.0
+        htf = compute_htf_bias(df_1h, df_4h)
+        feat_1h = prepare_entry_features(df_1h, cfg["strategy"])
+        feat_15m = prepare_15m_features(df_15m, cfg["strategy"])
+        radar_entry = inspect_entry_setups(
+            feat_1h, htf, cfg["strategy"], cfg["exits"],
+            df_15m_feat=feat_15m, sym_spec=spec,
+        )
+        radars[symbol] = {
+            "symbol": symbol,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "price": round(price, 5),
+            "min_leverage": spec.get("min_leverage", 1),
+            "max_leverage": spec.get("max_leverage", 15),
+            "htf": htf,
+            "indicators": radar_entry["indicators"],
+            "setups": radar_entry["setups"],
+            "active_signal": radar_entry["active_signal"],
+        }
 
-    payload = {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "price": round(price, 5),
-        "htf": htf,
-        "indicators": radar_entry["indicators"],
-        "setups": radar_entry["setups"],
-        "active_signal": radar_entry["active_signal"],
-    }
     _MARKET_CACHE["ts"] = now
-    _MARKET_CACHE["data"] = payload
-    return payload
+    _MARKET_CACHE["data"] = radars
+    return radars
 
 
 def _state_is_fresh(state, max_age_sec=25):
@@ -118,21 +135,25 @@ def build_snapshot():
     logs = _read_log_tail(os.path.join(LOG_DIR, "live.log"), lines=35)
 
     bot_live = _state_is_fresh(state, max_age_sec=35)
-    if bot_live:
-        radar = state["radar"]
+    if bot_live and state.get("radars"):
+        radars = state["radars"]
     else:
         try:
-            radar = _fetch_public_radar(cfg)
+            radars = _fetch_public_radars(cfg)
         except Exception as e:
-            radar = state.get("radar") or {
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "price": 0.0,
-                "htf": {"bias": "NEUTRAL", "bias_1h": "NEUTRAL", "bias_4h": "NEUTRAL", "adx_1h": 0.0},
-                "indicators": {},
-                "setups": [],
-                "active_signal": None,
-                "error": str(e),
+            radars = state.get("radars") or {
+                "ASTERUSDT": {
+                    "symbol": "ASTERUSDT",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "price": 0.0,
+                    "htf": {"bias": "NEUTRAL", "bias_1h": "NEUTRAL", "bias_4h": "NEUTRAL", "adx_1h": 0.0},
+                    "indicators": {},
+                    "setups": [],
+                    "active_signal": None,
+                    "error": str(e),
+                }
             }
+    radar = radars.get("ASTERUSDT") or next(iter(radars.values()))
 
     initial_eq = float(cfg.get("backtest", {}).get("initial_equity", 10.0))
     equity = float(state.get("equity", initial_eq))
@@ -223,8 +244,10 @@ def build_snapshot():
             "reason": "OK",
         },
         "position": state.get("position"),
+        "positions": state.get("positions") or ({cfg.get("symbol", "ASTERUSDT"): state["position"]} if state.get("position") else {}),
         "performance": performance,
         "radar": radar,
+        "radars": radars,
         "backtest_summary": bt_summary,
         "live_trades": live_trades,
         "backtest_trades": bt_trades,

@@ -1,18 +1,10 @@
-"""Bot eksekusi live Binance USDT-M Futures Testnet khusus ASTERUSDT.
+"""Bot eksekusi live Binance USDT-M Futures Testnet — Hybrid 15m Fast Scalp + 1h Sniper.
 
-Alur otomatis tiap 15 detik:
-1. Sinkronisasi posisi aktif di server Testnet dengan state_live.json.
-   - Jika TP1 partial (50%) sudah terisi, geser STOP_MARKET ke breakeven.
-   - Jika TP1 sudah terlewati, kawal sisa posisi dengan Chandelier Trailing Stop.
-   - Jika posisi sudah tertutup di server, catat hasil ke logs/trades_live.csv & RiskGuard.
-2. Saat tidak ada posisi & candle 5m baru saja tutup:
-   - Evaluasi tren 1h/4h dan 3 setup scalping 5m (tanpa look-ahead).
-   - Hitung ukuran posisi compounding (2.5% risiko ekuitas, maks 15x Isolated).
-   - Eksekusi MARKET + pasang STOP_MARKET & TAKE_PROFIT_MARKET di server Binance.
+Mendukung multi-aset (ASTERUSDT & XAUUSDT dengan leverage minimal 15x pada XAUUSDT).
 
 Contoh:
     python live.py --dry-run --once
-    python live.py --verify-order
+    python live.py --verify-order XAUUSDT
     python live.py
 """
 import argparse
@@ -31,14 +23,14 @@ from risk import (
     RiskGuard,
     calc_compounding_size,
     calc_roe_pct,
-    floor_to_step,
     round_to_tick,
-    update_chandelier_stop,
 )
 from strategy import (
     compute_htf_bias,
+    evaluate_15m_bar,
     evaluate_entry_bar,
     inspect_entry_setups,
+    prepare_15m_features,
     prepare_entry_features,
 )
 
@@ -86,24 +78,31 @@ def setup_logging():
     root.addHandler(ch)
 
 
-def load_state(initial_equity=100.0):
+def load_state(initial_equity=10.0):
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding="utf-8") as f:
             st = json.load(f)
-            st.setdefault("position", None)
+            st.setdefault("positions", {})
+            st.setdefault("radars", {})
+            st.setdefault("last_15m_ms", {})
+            st.setdefault("last_1h_ms", {})
             st.setdefault("guard", {})
-            st.setdefault("last_bar_ms", 0)
             st.setdefault("equity", initial_equity)
             st.setdefault("peak_equity", initial_equity)
-            st.setdefault("radar", {})
+            # Migrasi state lama 1 simbol jika ada
+            if st.get("position") and not st["positions"]:
+                st["positions"]["ASTERUSDT"] = st["position"]
             return st
     return {
         "position": None,
+        "positions": {},
         "guard": {},
-        "last_bar_ms": 0,
+        "last_15m_ms": {},
+        "last_1h_ms": {},
         "equity": initial_equity,
         "peak_equity": initial_equity,
         "radar": {},
+        "radars": {},
     }
 
 
@@ -135,83 +134,66 @@ def fmt_qty(qty, step):
     if step >= 1:
         return int(round(qty))
     decimals = max(0, -int(math.floor(math.log10(step))))
-    return round(qty, decimals)
+    return f"{round(qty, decimals):.{decimals}f}"
 
 
 def _drop_forming_candle(df):
-    """Buang candle terakhir yang masih berjalan agar evaluasi bebas look-ahead."""
     if len(df) <= 2:
         return df
     return df.iloc[:-1]
 
 
-class AsterLiveBot:
+class HybridLiveBot:
     def __init__(self, cfg, client, dry_run=False):
         self.cfg = cfg
         self.client = client
         self.dry_run = dry_run
-        self.symbol = cfg["symbol"]
         self.state = load_state(cfg["backtest"]["initial_equity"])
         self.guard = RiskGuard.from_dict(self.state.get("guard"), cfg["risk"])
 
     def has_auth(self):
         return bool(self.client.api_key and self.client.api_secret)
 
-    def fetch_market_frames(self):
+    def _symbols_cfg(self):
+        return self.cfg.get("symbols") or {self.cfg["symbol"]: self.cfg["spec"]}
+
+    def fetch_symbol_frames(self, symbol):
         live_cfg = self.cfg["live"]
-        raw_1h = self.client.klines(self.symbol, "1h", limit=int(live_cfg.get("kline_1h_limit", 260)))
-        raw_4h = self.client.klines(self.symbol, "4h", limit=int(live_cfg.get("kline_4h_limit", 100)))
+        raw_15m = self.client.klines(symbol, "15m", limit=int(live_cfg.get("kline_15m_limit", 240)))
+        raw_1h = self.client.klines(symbol, "1h", limit=int(live_cfg.get("kline_1h_limit", 260)))
+        raw_4h = self.client.klines(symbol, "4h", limit=int(live_cfg.get("kline_4h_limit", 100)))
 
-        df_1h_all = klines_from_binance_rest(raw_1h)
+        df_15m_all = klines_from_binance_rest(raw_15m)
+        df_15m = _drop_forming_candle(df_15m_all)
+        df_1h = _drop_forming_candle(klines_from_binance_rest(raw_1h))
         df_4h = _drop_forming_candle(klines_from_binance_rest(raw_4h))
-        df_1h = _drop_forming_candle(df_1h_all)
-        live_price = float(df_1h_all["close"].iloc[-1]) if not df_1h_all.empty else 0.0
-        return df_1h, df_4h, live_price
+        live_price = float(df_15m_all["close"].iloc[-1]) if not df_15m_all.empty else 0.0
+        return df_15m, df_1h, df_4h, live_price
 
-    def _replace_stop_order(self, close_side, stop_price):
-        tick = float(self.cfg["spec"]["tick_size"])
-        open_orders = self.client.open_conditional_orders(self.symbol)
-        for o in open_orders:
-            if o.get("orderType") == "STOP_MARKET" or o.get("type") == "STOP_MARKET":
-                algo_id = o.get("algoId")
-                if algo_id is not None:
-                    self.client.cancel_conditional(self.symbol, algo_id)
-        self.client.conditional_order(
-            self.symbol,
-            close_side,
-            "STOP_MARKET",
-            fmt_price(stop_price, tick),
-            close_position=True,
-        )
-
-    def _replace_tp_order(self, close_side, tp_price):
-        tick = float(self.cfg["spec"]["tick_size"])
-        open_orders = self.client.open_conditional_orders(self.symbol)
-        for o in open_orders:
+    def _replace_tp_order(self, symbol, spec, close_side, tp_price):
+        tick = float(spec["tick_size"])
+        for o in self.client.open_conditional_orders(symbol):
             if o.get("orderType") == "TAKE_PROFIT_MARKET" or o.get("type") == "TAKE_PROFIT_MARKET":
                 algo_id = o.get("algoId")
                 if algo_id is not None:
-                    self.client.cancel_conditional(self.symbol, algo_id)
+                    self.client.cancel_conditional(symbol, algo_id)
         self.client.conditional_order(
-            self.symbol,
-            close_side,
-            "TAKE_PROFIT_MARKET",
-            fmt_price(tp_price, tick),
-            close_position=True,
+            symbol, close_side, "TAKE_PROFIT_MARKET", fmt_price(tp_price, tick), close_position=True
         )
 
-    def _reconcile_position(self, df_feat, now_utc):
+    def _reconcile_symbol(self, symbol, spec, df_1h_feat, now_utc):
         if not self.has_auth() or self.dry_run:
             return
 
-        live_pos = self.client.position_info(self.symbol)
-        saved = self.state.get("position")
+        positions = self.state["positions"]
+        saved = positions.get(symbol)
+        live_pos = self.client.position_info(symbol)
 
-        # Kasus 1: Posisi sudah tertutup di server
+        # Posisi sudah tertutup di server Binance
         if saved is not None and live_pos is None:
-            self.client.cancel_all_conditional(self.symbol)
+            self.client.cancel_all_conditional(symbol)
             start_ms = int(saved.get("entry_ms", int(time.time() * 1000) - 86_400_000))
-            trades = self.client.user_trades(self.symbol, start_ms)
+            trades = self.client.user_trades(symbol, start_ms)
             realized = sum(float(t.get("realizedPnl", 0)) for t in trades)
             commission = sum(float(t.get("commission", 0)) for t in trades if t.get("commissionAsset") == "USDT")
             net_pnl = realized - commission
@@ -224,6 +206,8 @@ class AsterLiveBot:
             self.guard.record_trade(r_mult, now_utc, was_stop_loss=(net_pnl < 0))
 
             row = {
+                "symbol": symbol,
+                "tf": saved.get("tf", "1h"),
                 "entry_time": saved.get("entry_time"),
                 "exit_time": now_utc.isoformat(),
                 "side": saved.get("side"),
@@ -236,79 +220,48 @@ class AsterLiveBot:
                 "equity_after": round(equity, 4),
             }
             journal_trade(row)
-            log.info("Posisi %s %s ditutup server | Net: $%.2f (%.2fR) | Ekuitas: $%.2f",
-                     saved.get("side"), saved.get("setup"), net_pnl, r_mult, equity)
-            notify.send(f"[ASTER] CLOSE {saved.get('side')} ({saved.get('setup')}) | PnL ${net_pnl:+.2f} ({r_mult:+.2f}R) | Equity ${equity:.2f}")
-            self.state["position"] = None
+            log.info("CLOSE %s %s (%s) | Net: $%.2f (%.2fR) | Ekuitas: $%.2f",
+                     symbol, saved.get("side"), saved.get("setup"), net_pnl, r_mult, equity)
+            notify.send(f"[{symbol}] CLOSE {saved.get('side')} ({saved.get('setup')}) | PnL ${net_pnl:+.2f} ({r_mult:+.2f}R) | Eq ${equity:.2f}")
+            del positions[symbol]
             return
 
-        # Kasus 2: Posisi masih terbuka di server
+        # Posisi masih terbuka di server
         if saved is not None and live_pos is not None:
-            tick = float(self.cfg["spec"]["tick_size"])
+            tick = float(spec["tick_size"])
+            step = float(spec["qty_step"])
             exit_cfg = self.cfg["exits"]
             side = saved["side"]
             close_side = "SELL" if side == "LONG" else "BUY"
 
-            # Deteksi TP1 partial sudah terisi jika qty berkurang
-            if not saved.get("tp1_hit") and saved.get("partial_qty", 0) > 0:
-                if live_pos["qty"] < saved["init_qty"]:
-                    be_buf = float(exit_cfg.get("breakeven_buffer_pct", 0.15)) / 100.0
-                    be_px = saved["entry_price"] * (1.0 + be_buf if side == "LONG" else 1.0 - be_buf)
-                    new_sl = max(saved["stop_price"], be_px) if side == "LONG" else min(saved["stop_price"], be_px)
-                    new_sl = round_to_tick(new_sl, tick)
-                    self._replace_stop_order(close_side, new_sl)
-                    saved["stop_price"] = new_sl
-                    saved["tp1_hit"] = True
-                    saved["rem_qty"] = live_pos["qty"]
-                    log.info("TP1 tercapai -> SL digeser ke breakeven %.4f", new_sl)
-                    notify.send(f"[ASTER] TP1 hit! SL -> breakeven {new_sl:.4f}")
-
-            # Update target BB Mid dinamis saat ada candle 1h baru yang sudah tutup
-            if saved.get("use_bb_mid_tp") and not df_feat.empty:
-                latest_bar_ms = int(df_feat.index[-1].timestamp() * 1000)
-                if latest_bar_ms > int(saved.get("last_tp_bar_ms", 0)):
-                    bb_mid = float(df_feat.iloc[-1]["bb_mid"])
+            # Update target BB Mid dinamis khusus setup 1h
+            if saved.get("use_bb_mid_tp") and not df_1h_feat.empty:
+                latest_1h_ms = int(df_1h_feat.index[-1].timestamp() * 1000)
+                if latest_1h_ms > int(saved.get("last_tp_bar_ms", 0)):
+                    bb_mid = float(df_1h_feat.iloc[-1]["bb_mid"])
                     mark_px = float(live_pos["mark_price"])
                     if (side == "LONG" and mark_px >= bb_mid) or (side == "SHORT" and mark_px <= bb_mid):
-                        log.info("Mark %.4f melewati BB Mid %.4f -> tutup posisi profit", mark_px, bb_mid)
-                        self.client.cancel_all_conditional(self.symbol)
-                        self.client.market_order(self.symbol, close_side, fmt_qty(live_pos["qty"], float(self.cfg["spec"]["qty_step"])), reduce_only=True)
+                        log.info("%s Mark %.4f melewati BB Mid %.4f -> tutup profit", symbol, mark_px, bb_mid)
+                        self.client.cancel_all_conditional(symbol)
+                        self.client.market_order(symbol, close_side, fmt_qty(live_pos["qty"], step), reduce_only=True)
                         return
                     new_tp = round_to_tick(bb_mid, tick)
                     if abs(new_tp - float(saved["tp2_price"])) >= 2 * tick:
-                        self._replace_tp_order(close_side, new_tp)
+                        self._replace_tp_order(symbol, spec, close_side, new_tp)
                         saved["tp2_price"] = new_tp
-                        log.info("Target BB Mid diperbarui ke %.4f", new_tp)
-                    saved["last_tp_bar_ms"] = latest_bar_ms
+                        log.info("%s Target BB Mid diperbarui ke %s", symbol, fmt_price(new_tp, tick))
+                    saved["last_tp_bar_ms"] = latest_1h_ms
 
-            # Update Chandelier Trailing Stop jika TP1 sudah hit dan ada candle baru
-            if not df_feat.empty:
-                last_row = df_feat.iloc[-1]
-                saved["highest_high"] = max(float(saved.get("highest_high", last_row["high"])), float(last_row["high"]))
-                saved["lowest_low"] = min(float(saved.get("lowest_low", last_row["low"])), float(last_row["low"]))
-                if saved.get("tp1_hit") and float(last_row["atr14"]) > 0:
-                    cand = update_chandelier_stop(
-                        side,
-                        saved["stop_price"],
-                        saved["highest_high"],
-                        saved["lowest_low"],
-                        float(last_row["atr14"]),
-                        float(exit_cfg.get("chandelier_atr_mult", 2.2)),
-                    )
-                    cand = round_to_tick(cand, tick)
-                    improved = (cand > saved["stop_price"] + tick) if side == "LONG" else (cand < saved["stop_price"] - tick)
-                    if improved:
-                        self._replace_stop_order(close_side, cand)
-                        saved["stop_price"] = cand
-                        log.info("Chandelier Trailing SL diperbarui ke %.4f", cand)
-
-            # Time-stop jika stagnan melebihi max_hold_bars sebelum TP1
-            max_hold_min = int(exit_cfg.get("max_hold_bars", 48)) * 60
+            # Time-stop sesuai timeframe entry (15m = 8 jam, 1h = 48 jam)
+            if saved.get("tf") == "15m":
+                max_hold_min = int(exit_cfg.get("max_hold_bars_15m", 32)) * 15
+            else:
+                max_hold_min = int(exit_cfg.get("max_hold_bars", 48)) * 60
             held_min = (int(time.time() * 1000) - int(saved["entry_ms"])) / 60_000.0
-            if not saved.get("tp1_hit") and held_min >= max_hold_min:
-                log.info("Time-stop tercapai (%.0f menit) -> tutup posisi ASTERUSDT", held_min)
-                self.client.cancel_all_conditional(self.symbol)
-                self.client.market_order(self.symbol, close_side, fmt_qty(live_pos["qty"], float(self.cfg["spec"]["qty_step"])), reduce_only=True)
+            if held_min >= max_hold_min:
+                log.info("%s Time-stop tercapai (%.0f menit) -> tutup posisi", symbol, held_min)
+                self.client.cancel_all_conditional(symbol)
+                self.client.market_order(symbol, close_side, fmt_qty(live_pos["qty"], step), reduce_only=True)
                 return
 
             saved["mark_price"] = live_pos["mark_price"]
@@ -318,30 +271,26 @@ class AsterLiveBot:
                 2,
             )
 
-    def _open_position(self, sig, sizing):
-        spec = self.cfg["spec"]
+    def _open_position(self, symbol, spec, sig, sizing):
         tick = float(spec["tick_size"])
         step = float(spec["qty_step"])
-        min_qty = float(spec["min_qty"])
-        min_notional = float(spec["min_notional"])
         exit_cfg = self.cfg["exits"]
 
         side = sig["side"]
         open_side = "BUY" if side == "LONG" else "SELL"
         close_side = "SELL" if side == "LONG" else "BUY"
-        qty = fmt_qty(sizing["qty"], step)
+        qty_str = fmt_qty(sizing["qty"], step)
 
-        self.client.set_isolated(self.symbol)
-        self.client.set_leverage(self.symbol, sizing["leverage"])
-        self.client.cancel_all_conditional(self.symbol)
+        self.client.set_isolated(symbol)
+        self.client.set_leverage(symbol, sizing["leverage"])
+        self.client.cancel_all_conditional(symbol)
 
-        order_res = self.client.market_order(self.symbol, open_side, qty)
+        order_res = self.client.market_order(symbol, open_side, qty_str)
         fill_price = float(order_res.get("avgPrice") or 0.0) or sig["entry_ref"]
         stop_dist = abs(sig["entry_ref"] - sig["stop_price"])
         stop_px = round_to_tick(fill_price - stop_dist if side == "LONG" else fill_price + stop_dist, tick)
-        tp1_r = float(sig.get("tp1_r", exit_cfg.get("partial_at_r", 1.2)))
+
         tp2_r = float(sig.get("tp2_r", exit_cfg.get("take_profit_r", 2.2)))
-        tp1_px = round_to_tick(fill_price + tp1_r * stop_dist if side == "LONG" else fill_price - tp1_r * stop_dist, tick)
         use_bb_mid = bool(sig.get("use_bb_mid_tp"))
         if use_bb_mid:
             bb_mid_px = round_to_tick(float(sig["bb_mid"]), tick)
@@ -354,38 +303,26 @@ class AsterLiveBot:
 
         try:
             self.client.conditional_order(
-                self.symbol, close_side, "STOP_MARKET", fmt_price(stop_px, tick), close_position=True
+                symbol, close_side, "STOP_MARKET", fmt_price(stop_px, tick), close_position=True
             )
         except Exception as e:
-            log.error("GAGAL pasang STOP_MARKET (%s) -> tutup darurat sekarang!", e)
-            self.client.market_order(self.symbol, close_side, qty, reduce_only=True)
+            log.error("%s GAGAL pasang STOP_MARKET (%s) -> tutup darurat!", symbol, e)
+            self.client.market_order(symbol, close_side, qty_str, reduce_only=True)
             raise
 
-        half_qty = fmt_qty(floor_to_step(qty * float(exit_cfg.get("partial_fraction", 0.5)), step), step)
-        if half_qty >= min_qty and (half_qty * tp1_px) >= min_notional and (qty - half_qty) >= min_qty:
-            try:
-                self.client.conditional_order(
-                    self.symbol, close_side, "TAKE_PROFIT_MARKET", fmt_price(tp1_px, tick), qty=half_qty
-                )
-            except Exception as e:
-                log.warning("TP1 partial gagal dipasang (%s), lanjut dengan TP2 penuh", e)
-                half_qty = 0
-        else:
-            half_qty = 0
-
         self.client.conditional_order(
-            self.symbol, close_side, "TAKE_PROFIT_MARKET", fmt_price(tp2_px, tick), close_position=True
+            symbol, close_side, "TAKE_PROFIT_MARKET", fmt_price(tp2_px, tick), close_position=True
         )
 
         now_ms = int(time.time() * 1000)
-        self.state["position"] = {
+        self.state["positions"][symbol] = {
+            "symbol": symbol,
+            "tf": sig.get("tf", "1h"),
             "side": side,
             "setup": sig["setup"],
             "score": sig["score"],
-            "init_qty": qty,
-            "rem_qty": qty,
-            "partial_qty": half_qty,
-            "tp1_hit": False,
+            "init_qty": sizing["qty"],
+            "rem_qty": sizing["qty"],
             "leverage": sizing["leverage"],
             "margin_used": sizing["margin_used"],
             "risk_usdt": sizing["risk_usdt"],
@@ -393,31 +330,28 @@ class AsterLiveBot:
             "entry_price": round(fill_price, 5),
             "mark_price": round(fill_price, 5),
             "stop_price": stop_px,
-            "tp1_price": tp1_px,
+            "tp1_price": tp2_px,
             "tp2_price": tp2_px,
             "use_bb_mid_tp": use_bb_mid,
-            "last_tp_bar_ms": int(self.state.get("last_bar_ms", 0)),
+            "last_tp_bar_ms": int(self.state["last_1h_ms"].get(symbol, 0)),
             "roe_pct": 0.0,
             "unrealized_pnl": 0.0,
-            "highest_high": fill_price,
-            "lowest_low": fill_price,
             "entry_ms": now_ms,
             "entry_time": datetime.now(timezone.utc).isoformat(),
         }
-        log.info("ENTRY %s %s qty=%s lev=%dx @ %.4f | SL %.4f | TP1 %.4f | TP2 %.4f",
-                 side, sig["setup"], qty, sizing["leverage"], fill_price, stop_px, tp1_px, tp2_px)
+        log.info("ENTRY %s [%s] %s %s qty=%s lev=%dx @ %s | SL %s | TP %s",
+                 symbol, sig.get("tf"), side, sig["setup"], qty_str, sizing["leverage"],
+                 fmt_price(fill_price, tick), fmt_price(stop_px, tick), fmt_price(tp2_px, tick))
         notify.send(
-            f"[ASTER] ENTRY {side} ({sig['setup']}) qty={qty} {sizing['leverage']}x @ {fill_price:.4f}\n"
-            f"SL={stop_px:.4f} | TP1={tp1_px:.4f} | TP2={tp2_px:.4f}"
+            f"[{symbol}] ENTRY {side} ({sig['setup']} {sig.get('tf')}) qty={qty_str} {sizing['leverage']}x @ {fmt_price(fill_price, tick)}\n"
+            f"SL={fmt_price(stop_px, tick)} | TP={fmt_price(tp2_px, tick)}"
         )
 
     def run_cycle(self):
         self.cfg = load_config()
         now_utc = datetime.now(timezone.utc)
-        df_1h, df_4h, live_price = self.fetch_market_frames()
-        htf = compute_htf_bias(df_1h, df_4h)
-        df_feat = prepare_entry_features(df_1h, self.cfg["strategy"])
-        radar_entry = inspect_entry_setups(df_feat, htf, self.cfg["strategy"], self.cfg["exits"])
+        symbols_cfg = self._symbols_cfg()
+        max_open = int(self.cfg["risk"].get("max_open_positions", 2))
 
         if self.has_auth() and not self.dry_run:
             equity = self.client.usdt_balance()
@@ -428,79 +362,112 @@ class AsterLiveBot:
         else:
             equity = float(self.state.get("equity", self.cfg["backtest"]["initial_equity"]))
 
-        self._reconcile_position(df_feat, now_utc)
+        any_new_bar = False
+        log_parts = []
+        for symbol, spec in symbols_cfg.items():
+            df_15m, df_1h, df_4h, live_price = self.fetch_symbol_frames(symbol)
+            htf = compute_htf_bias(df_1h, df_4h)
+            df_1h_feat = prepare_entry_features(df_1h, self.cfg["strategy"])
+            df_15m_feat = prepare_15m_features(df_15m, self.cfg["strategy"])
+            radar = inspect_entry_setups(
+                df_1h_feat, htf, self.cfg["strategy"], self.cfg["exits"],
+                df_15m_feat=df_15m_feat, sym_spec=spec,
+            )
 
-        last_bar_ms = int(df_1h.index[-1].timestamp() * 1000) if not df_1h.empty else 0
-        is_new_bar = last_bar_ms > int(self.state.get("last_bar_ms", 0))
-        if is_new_bar:
+            self._reconcile_symbol(symbol, spec, df_1h_feat, now_utc)
+
+            bar_15m_ms = int(df_15m.index[-1].timestamp() * 1000) if not df_15m.empty else 0
+            bar_1h_ms = int(df_1h.index[-1].timestamp() * 1000) if not df_1h.empty else 0
+            new_15m = bar_15m_ms > int(self.state["last_15m_ms"].get(symbol, 0))
+            new_1h = bar_1h_ms > int(self.state["last_1h_ms"].get(symbol, 0))
+            if new_15m:
+                self.state["last_15m_ms"][symbol] = bar_15m_ms
+                any_new_bar = True
+            if new_1h:
+                self.state["last_1h_ms"][symbol] = bar_1h_ms
+
+            allowed, guard_reason = self.guard.can_trade(now_utc)
+            sig = None
+            if symbol not in self.state["positions"] and len(self.state["positions"]) < max_open:
+                if new_1h:
+                    sig = evaluate_entry_bar(df_1h_feat, len(df_1h_feat) - 1, htf, self.cfg["strategy"], self.cfg["exits"], sym_spec=spec)
+                if sig is None and new_15m:
+                    sig = evaluate_15m_bar(df_15m_feat, len(df_15m_feat) - 1, htf, self.cfg["strategy"], self.cfg["exits"], sym_spec=spec)
+
+                if sig is not None:
+                    used_margin = sum(float(p.get("margin_used", 0)) for p in self.state["positions"].values())
+                    avail_eq = max(0.0, equity - used_margin * 0.5)
+                    sizing = calc_compounding_size(
+                        avail_eq, float(self.state.get("peak_equity", equity)),
+                        sig["entry_ref"], sig["stop_price"], spec, self.cfg["risk"]
+                    )
+                    if sizing is not None and (used_margin + sizing["margin_used"]) <= equity * 0.90:
+                        if allowed and not self.dry_run and self.has_auth():
+                            self._open_position(symbol, spec, sig, sizing)
+
+            self.state["radars"][symbol] = {
+                "symbol": symbol,
+                "updated_at": now_utc.isoformat(),
+                "price": round(live_price, 5),
+                "min_leverage": spec.get("min_leverage", 1),
+                "max_leverage": spec.get("max_leverage", 15),
+                "htf": htf,
+                "indicators": radar["indicators"],
+                "setups": radar["setups"],
+                "active_signal": sig or radar["active_signal"],
+            }
+            px_fmt = f"{live_price:.4f}" if live_price < 10 else f"{live_price:.2f}"
+            log_parts.append(
+                f"{symbol}={px_fmt}(4h:{htf['bias_4h']} RSI7:{radar['indicators'].get('rsi7_15m', 0):.0f} Sig:{sig['setup'] if sig else 'NONE'})"
+            )
+
+        if any_new_bar:
             self.guard.tick_bar(now_utc)
-            self.state["last_bar_ms"] = last_bar_ms
 
         allowed, guard_reason = self.guard.can_trade(now_utc)
-        sig = None
-        sizing = None
-        if self.state.get("position") is None and is_new_bar:
-            sig = evaluate_entry_bar(
-                df_feat, len(df_feat) - 1, htf,
-                self.cfg["strategy"], self.cfg["exits"]
-            )
-            if sig is not None:
-                sizing = calc_compounding_size(
-                    equity, float(self.state.get("peak_equity", equity)),
-                    sig["entry_ref"], sig["stop_price"], self.cfg["spec"], self.cfg["risk"]
-                )
-                if sizing is not None and allowed and not self.dry_run and self.has_auth():
-                    self._open_position(sig, sizing)
-
         self.state["guard"] = self.guard.to_dict()
         self.state["guard"]["allowed"] = allowed
         self.state["guard"]["reason"] = guard_reason
-        self.state["radar"] = {
-            "updated_at": now_utc.isoformat(),
-            "price": round(live_price, 5),
-            "htf": htf,
-            "indicators": radar_entry["indicators"],
-            "setups": radar_entry["setups"],
-            "active_signal": sig or radar_entry["active_signal"],
-        }
+        self.state["radar"] = self.state["radars"].get("ASTERUSDT") or next(iter(self.state["radars"].values()), {})
+        self.state["position"] = next(iter(self.state["positions"].values()), None)
+
         if not self.dry_run:
             save_state(self.state)
 
-        log.info(
-            "ASTER=%.4f | Bias=%s (1h:%s 4h:%s ADX:%.1f) | RVOL=%.2fx | Guard=%s | Signal=%s",
-            live_price, htf["bias"], htf["bias_1h"], htf["bias_4h"], htf["adx_1h"],
-            radar_entry["indicators"].get("rvol", 0.0), guard_reason,
-            f"{sig['side']} {sig['setup']}" if sig else "NONE",
-        )
+        log.info(" | ".join(log_parts) + f" | Guard={guard_reason}")
         return self.state
 
 
-def verify_order_flow(cfg, client):
-    """Uji end-to-end di Testnet: buka posisi kecil ASTERUSDT -> cek SL/TP -> tutup bersih."""
-    symbol = cfg["symbol"]
-    tick = float(cfg["spec"]["tick_size"])
+def verify_order_flow(cfg, client, symbol="ASTERUSDT"):
+    """Uji end-to-end di Testnet: buka posisi kecil -> cek SL/TP -> tutup bersih."""
+    symbols_cfg = cfg.get("symbols") or {cfg["symbol"]: cfg["spec"]}
+    spec = symbols_cfg[symbol]
+    tick = float(spec["tick_size"])
+    step = float(spec["qty_step"])
+    min_lev = int(spec.get("min_leverage", 5))
     price = client.mark_price(symbol)
-    qty = max(int(cfg["spec"]["min_qty"]), int(math.ceil(6.0 / price)))
-    sl_px = fmt_price(price * 0.96, tick)
-    tp_px = fmt_price(price * 1.04, tick)
+    raw_qty = max(float(spec["min_qty"]), math.ceil((6.0 / price) / step) * step)
+    qty_str = fmt_qty(raw_qty, step)
+    sl_px = fmt_price(price * 0.985, tick)
+    tp_px = fmt_price(price * 1.015, tick)
 
-    log.info("VERIFY: mark=%.4f | qty=%d ASTER | SL=%s | TP=%s", price, qty, sl_px, tp_px)
+    log.info("VERIFY %s: mark=%.4f | qty=%s | lev=%dx | SL=%s | TP=%s", symbol, price, qty_str, max(5, min_lev), sl_px, tp_px)
     client.set_isolated(symbol)
-    client.set_leverage(symbol, 5)
+    client.set_leverage(symbol, max(5, min_lev))
     client.cancel_all_conditional(symbol)
 
-    client.market_order(symbol, "BUY", qty)
+    client.market_order(symbol, "BUY", qty_str)
     client.conditional_order(symbol, "SELL", "STOP_MARKET", sl_px, close_position=True)
     client.conditional_order(symbol, "SELL", "TAKE_PROFIT_MARKET", tp_px, close_position=True)
 
     orders = client.open_conditional_orders(symbol)
-    log.info("VERIFY: %d conditional orders aktif di server Testnet", len(orders))
+    log.info("VERIFY %s: %d conditional orders aktif di server Testnet", symbol, len(orders))
 
     client.cancel_all_conditional(symbol)
     amt = client.position_amount(symbol)
     if abs(amt) > 0:
-        client.market_order(symbol, "SELL" if amt > 0 else "BUY", int(abs(amt)), reduce_only=True)
-    log.info("VERIFY SELESAI: posisi & order ASTERUSDT kembali bersih (amt=%.1f)", client.position_amount(symbol))
+        client.market_order(symbol, "SELL" if amt > 0 else "BUY", fmt_qty(abs(amt), step), reduce_only=True)
+    log.info("VERIFY SELESAI %s: posisi bersih (amt=%.4f)", symbol, client.position_amount(symbol))
 
 
 def main():
@@ -508,10 +475,10 @@ def main():
     env_used = load_env()
     cfg = load_config()
 
-    parser = argparse.ArgumentParser(description="Live Testnet bot scalping ASTERUSDT")
+    parser = argparse.ArgumentParser(description="Live Testnet bot Hybrid 15m+1h (ASTERUSDT & XAUUSDT)")
     parser.add_argument("--dry-run", action="store_true", help="Evaluasi sinyal tanpa mengirim order")
     parser.add_argument("--once", action="store_true", help="Jalankan satu siklus lalu berhenti")
-    parser.add_argument("--verify-order", action="store_true", help="Uji order nyata kecil lalu tutup bersih di Testnet")
+    parser.add_argument("--verify-order", nargs="?", const="ASTERUSDT", default=None, help="Uji order nyata kecil di Testnet (ASTERUSDT atau XAUUSDT)")
     args = parser.parse_args()
 
     api_key = os.environ.get("BINANCE_TESTNET_API_KEY") or os.environ.get("BINANCE_API_KEY", "")
@@ -524,10 +491,10 @@ def main():
     if args.verify_order:
         if not api_key or not api_secret:
             raise SystemExit("API key Testnet wajib diisi di .env untuk --verify-order.")
-        verify_order_flow(cfg, client)
+        verify_order_flow(cfg, client, symbol=args.verify_order.upper())
         return
 
-    bot = AsterLiveBot(cfg, client, dry_run=args.dry_run)
+    bot = HybridLiveBot(cfg, client, dry_run=args.dry_run)
     if args.once:
         bot.run_cycle()
         return

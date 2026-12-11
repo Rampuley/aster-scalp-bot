@@ -32,7 +32,7 @@ def effective_risk_pct(equity, peak_equity, risk_cfg):
 
 
 def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
-    """Hitung ukuran posisi ASTERUSDT dengan koridor margin 30%–50% ekuitas (target 40%)."""
+    """Hitung ukuran posisi berbasis risiko compounding dengan batas min/max leverage per simbol."""
     stop_dist = abs(entry - stop)
     if equity <= 0 or entry <= 0 or stop_dist <= 0:
         return None
@@ -40,11 +40,12 @@ def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
     qty_step = float(spec.get("qty_step", 1))
     min_qty = float(spec.get("min_qty", 1))
     min_notional = float(spec.get("min_notional", 5.0))
-    max_leverage = int(risk_cfg.get("max_leverage", 15))
+    min_leverage = int(spec.get("min_leverage", risk_cfg.get("min_leverage", 1)))
+    max_leverage = int(spec.get("max_leverage", risk_cfg.get("max_leverage", 15)))
     max_stop_roe_pct = float(risk_cfg.get("max_stop_roe_pct", 55.0))
 
-    min_margin_pct = float(risk_cfg.get("min_margin_pct", 30.0))
-    target_margin_pct = float(risk_cfg.get("target_margin_pct", 40.0))
+    min_margin_pct = float(risk_cfg.get("min_margin_pct", 25.0))
+    target_margin_pct = float(risk_cfg.get("target_margin_pct", 38.0))
     max_margin_pct = float(risk_cfg.get("max_margin_pct", 50.0))
 
     min_m = equity * (min_margin_pct / 100.0)
@@ -56,7 +57,9 @@ def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
 
     stop_pct = stop_dist / entry
     safe_max_lev = int(math.floor(max_stop_roe_pct / max(stop_pct * 100.0, 0.05)))
-    safe_max_lev = max(1, min(max_leverage, safe_max_lev))
+    safe_max_lev = min(max_leverage, safe_max_lev)
+    if safe_max_lev < min_leverage:
+        return None
 
     capped_qty = min(risk_usdt / stop_dist, (max_m * safe_max_lev) / entry)
     qty = floor_to_step(capped_qty, qty_step)
@@ -69,7 +72,7 @@ def calc_compounding_size(equity, peak_equity, entry, stop, spec, risk_cfg):
     if qty < min_qty or notional < min_notional:
         return None
 
-    lo_lev = max(1, int(math.ceil(notional / max_m)))
+    lo_lev = max(min_leverage, int(math.ceil(notional / max_m)))
     hi_lev = min(safe_max_lev, max(lo_lev, int(math.floor(notional / max(min_m, 0.01)))))
     if lo_lev > safe_max_lev:
         return None

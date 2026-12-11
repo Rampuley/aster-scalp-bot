@@ -7,10 +7,20 @@ import pandas as pd
 
 from data import resample_ohlcv
 from risk import RiskGuard, calc_compounding_size, effective_risk_pct, update_chandelier_stop
-from strategy import build_signal_series, evaluate_entry_bar, prepare_entry_features
+from strategy import (
+    build_signal_series,
+    evaluate_15m_bar,
+    evaluate_entry_bar,
+    prepare_15m_features,
+    prepare_entry_features,
+)
 
 
-SPEC_ASTER = {"qty_step": 1, "min_qty": 1, "min_notional": 5.0, "tick_size": 0.0001}
+SPEC_ASTER = {"qty_step": 1, "min_qty": 1, "min_notional": 5.0, "tick_size": 0.0001, "min_leverage": 1, "max_leverage": 15}
+SPEC_XAU = {
+    "qty_step": 0.001, "min_qty": 0.001, "min_notional": 5.0, "tick_size": 0.01,
+    "min_leverage": 15, "max_leverage": 25, "min_stop_pct_15m": 0.25, "min_stop_pct_1h": 0.45, "max_stop_pct": 3.0,
+}
 RISK_CFG = {
     "risk_per_trade_pct": 10.5,
     "dd_throttle_pct": 15.0,
@@ -167,6 +177,37 @@ class TestRiskAndStrategy(unittest.TestCase):
         self.assertEqual(sig_f["setup"], "trend_dip_fade")
         self.assertEqual(sig_f["side"], "LONG")
         self.assertTrue(sig_f["use_bb_mid_tp"])
+
+    def test_xau_enforces_min_leverage_15x(self):
+        # XAU @ 3660 dengan jarak SL 0.5% ($18.30) dan ekuitas $10 -> leverage wajib >= 15x
+        sz = calc_compounding_size(10.0, 10.0, entry=3660.0, stop=3641.7, spec=SPEC_XAU, risk_cfg=RISK_CFG)
+        self.assertIsNotNone(sz)
+        self.assertGreaterEqual(sz["leverage"], 15)
+        self.assertLessEqual(sz["leverage"], 25)
+        self.assertGreaterEqual(sz["notional"], 5.0)
+        self.assertLessEqual(sz["stop_roe_pct"], 55.5)
+
+    def test_15m_trend_rsi7_signal(self):
+        idx = pd.date_range("2026-06-01", periods=60, freq="15min", tz="UTC")
+        base = np.full(60, 3660.0)
+        df = pd.DataFrame({
+            "open": base, "high": base + 3.0, "low": base - 3.0, "close": base,
+            "volume": np.full(60, 500.0),
+        }, index=idx)
+        for k in range(52, 59):
+            df.iloc[k, df.columns.get_loc("close")] = 3658.0 - (k - 52) * 3.0
+            df.iloc[k, df.columns.get_loc("open")] = 3659.0 - (k - 52) * 3.0
+        df.iloc[59, df.columns.get_loc("open")] = 3634.0
+        df.iloc[59, df.columns.get_loc("close")] = 3636.0
+        df.iloc[59, df.columns.get_loc("low")] = 3632.0
+
+        strat_15 = dict(STRAT_CFG, enabled_15m_setups=["trend_rsi7_15m"], rsi7_15m_long=25.0)
+        feat = prepare_15m_features(df, strat_15)
+        sig = evaluate_15m_bar(feat, 59, {"strict_4h": "LONG", "raw_4h": "LONG", "bias_1h": "LONG", "adx_4h": 20.0}, strat_15, EXIT_CFG, sym_spec=SPEC_XAU)
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig["tf"], "15m")
+        self.assertEqual(sig["setup"], "trend_rsi7_15m")
+        self.assertEqual(sig["side"], "LONG")
 
 
 if __name__ == "__main__":

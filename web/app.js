@@ -1,4 +1,6 @@
 const $ = (id) => document.getElementById(id);
+let activeSym = "ASTERUSDT";
+let lastSnap = null;
 
 function setPill(el, text) {
   el.textContent = text;
@@ -75,7 +77,7 @@ function renderTradesTable(targetId, rows) {
   const table = document.createElement("table");
   const thead = document.createElement("thead");
   const hdr = document.createElement("tr");
-  for (const h of ["Waktu Tutup", "Arah", "Setup", "Qty", "Lev", "Net PnL", "R", "Ekuitas"]) {
+  for (const h of ["Waktu Tutup", "Aset", "Arah", "Setup", "Qty", "Lev", "Net PnL", "R", "Ekuitas"]) {
     const th = document.createElement("th");
     th.textContent = h;
     hdr.appendChild(th);
@@ -90,8 +92,9 @@ function renderTradesTable(targetId, rows) {
     const rMult = Number(r.r_multiple || 0);
     const cells = [
       String(r.exit_time || "").slice(0, 19).replace("T", " "),
+      r.symbol || "ASTERUSDT",
       r.side || "-",
-      r.setup || "-",
+      (r.setup || "-") + (r.tf ? ` (${r.tf})` : ""),
       r.qty || "-",
       (r.leverage || "-") + "x",
       (pnl >= 0 ? "+" : "") + "$" + pnl.toFixed(2),
@@ -101,7 +104,7 @@ function renderTradesTable(targetId, rows) {
     cells.forEach((c, idx) => {
       const td = document.createElement("td");
       td.textContent = c;
-      if (idx === 5 || idx === 6) td.className = pnl >= 0 ? "pos-num" : "neg-num";
+      if (idx === 6 || idx === 7) td.className = pnl >= 0 ? "pos-num" : "neg-num";
       tr.appendChild(td);
     });
     tbody.appendChild(tr);
@@ -163,12 +166,16 @@ function renderChart(points) {
 }
 
 function updateUI(snap) {
-  $("live-price").textContent = Number(snap.market.price || 0).toFixed(4);
+  lastSnap = snap;
+  const radars = snap.radars || {};
+  const curRadar = radars[activeSym] || snap.radar || {};
+  const curPx = Number(curRadar.price || snap.market.price || 0);
+  $("live-price").textContent = curPx >= 10 ? curPx.toFixed(2) : curPx.toFixed(4);
   const badge = $("bot-badge");
   badge.textContent = snap.bot_status;
   badge.className = "badge " + (snap.bot_status === "LIVE" ? "live" : "standby");
 
-  const htf = snap.radar.htf || {};
+  const htf = curRadar.htf || {};
   setPill($("bias-main"), htf.bias || "NEUTRAL");
   setPill($("bias-1h"), htf.bias_1h || "NEUTRAL");
   setPill($("bias-4h"), htf.bias_4h || "NEUTRAL");
@@ -210,17 +217,19 @@ function updateUI(snap) {
     $("kpi-bt-sub").textContent = `${bt.total_trades} trade | WR ${bt.win_rate_pct}% | PF ${bt.profit_factor} | DD ${bt.max_drawdown_pct}%`;
   }
 
-  const ind = snap.radar.indicators || {};
-  $("radar-updated").textContent = String(snap.radar.updated_at || "").slice(11, 19) + " UTC";
-  $("ind-ema9").textContent = ind.ema9 ? Number(ind.ema9).toFixed(4) : "-";
-  $("ind-ema21").textContent = ind.ema21 ? Number(ind.ema21).toFixed(4) : "-";
+  const ind = curRadar.indicators || {};
+  $("radar-sym").textContent = activeSym;
+  $("radar-updated").textContent = String(curRadar.updated_at || "").slice(11, 19) + " UTC";
+  $("ind-rsi7").textContent = ind.rsi7_15m ? Number(ind.rsi7_15m).toFixed(1) : "-";
+  $("ind-rvol15").textContent = ind.rvol_15m ? Number(ind.rvol_15m).toFixed(2) + "x" : "-";
   $("ind-rsi").textContent = ind.rsi14 ? Number(ind.rsi14).toFixed(1) : "-";
   $("ind-adx").textContent = ind.adx14 ? Number(ind.adx14).toFixed(1) : "-";
-  $("ind-rvol").textContent = ind.rvol ? Number(ind.rvol).toFixed(2) + "x" : "-";
-  $("ind-atr").textContent = ind.atr14 ? Number(ind.atr14).toFixed(5) : "-";
+  $("ind-ema21").textContent = ind.bb_mid ? Number(ind.bb_mid).toFixed(curPx >= 10 ? 2 : 4) : "-";
+  $("ind-atr").textContent = ind.atr14 ? Number(ind.atr14).toFixed(curPx >= 10 ? 2 : 5) : "-";
 
-  renderSetups(snap.radar.setups);
-  renderPosition(snap.position);
+  renderSetups(curRadar.setups);
+  const posMap = snap.positions || {};
+  renderPosition(posMap[activeSym] || snap.position);
 
   $("chart-source").textContent = snap.live_trades.length ? "Sumber: Live Testnet" : "Sumber: Simulasi Backtest";
   renderChart(snap.equity_points);
@@ -234,6 +243,15 @@ function updateUI(snap) {
   box.textContent = (snap.logs && snap.logs.length) ? snap.logs.join("\n") : "Belum ada log live.py.";
   logHost.appendChild(box);
 }
+
+document.querySelectorAll(".sym-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".sym-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeSym = btn.dataset.sym;
+    if (lastSnap) updateUI(lastSnap);
+  });
+});
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
